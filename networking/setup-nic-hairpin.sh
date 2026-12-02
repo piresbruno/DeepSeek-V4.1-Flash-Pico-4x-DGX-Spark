@@ -66,14 +66,20 @@ bump_hairpin_queues() {
   done
   if [ "$reloaded" -eq 1 ]; then
     echo "[$HOST] Waiting for all 4 ring interfaces to regain carrier + IPv4..."
-    for _ in $(seq 1 20); do
+    # The address comes back before the carrier does, and until the link is up the kernel refuses
+    # `ip route replace ... via <peer>` ("Nexthop has invalid gateway"), which stops `up` before the tc
+    # hairpin filters and the TX tagger: the opposite-rank QPs then die with "transport retry counter
+    # exceeded". Wait for both, and on the peer's side of each cable too (it may be rebooting as well).
+    for _ in $(seq 1 120); do
       ok=1
       for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
+        [ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = 1 ] || ok=0
         ip -4 addr show dev "$dev" | grep -q "inet " || ok=0
       done
       [ "$ok" -eq 1 ] && break
       sleep 0.5
     done
+    [ "$ok" -eq 1 ] || { echo "[$HOST] ring interfaces still without carrier + IPv4 after 60 s"; exit 3; }
   fi
 }
 
