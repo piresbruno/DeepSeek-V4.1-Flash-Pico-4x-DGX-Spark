@@ -19,6 +19,7 @@
 #   sudo bash setup-nic-hairpin.sh up
 #   sudo bash setup-nic-hairpin.sh status
 #   sudo bash setup-nic-hairpin.sh down
+#   bash setup-nic-hairpin.sh print-routes [HOST]   # the opposite-rank routes, as ip commands
 
 set -euo pipefail
 
@@ -101,6 +102,31 @@ start_tx_tag() {
   cat "$LOG_FILE"
 }
 
+# The opposite-rank host routes hairpin needs on HOST, one "dst via dev src" per line. Another stack on
+# the same Sparks may route these addresses its own way: start.sh re-applies them before every launch.
+routes_for() {
+  case "$1" in
+    "$R0_HOST")  # Rank 0 <-> Rank 2 (D0 via R1, D1 via R3)
+      echo "$R2_D0_F1_IP $R1_D0_F1_IP $D0_F0 $R0_D0_F0_IP"
+      echo "$R2_D1_F0_IP $R3_D1_F0_IP $D1_F1 $R0_D1_F1_IP" ;;
+    "$R1_HOST")  # Rank 1 <-> Rank 3 (D0 via R2, D1 via R0)
+      echo "$R3_D0_F1_IP $R2_D0_F1_IP $D0_F0 $R1_D0_F0_IP"
+      echo "$R3_D1_F0_IP $R0_D1_F0_IP $D1_F1 $R1_D1_F1_IP" ;;
+    "$R2_HOST")  # Rank 2 <-> Rank 0 (D0 via R1, D1 via R3)
+      echo "$R0_D0_F0_IP $R1_D0_F0_IP $D0_F1 $R2_D0_F1_IP"
+      echo "$R0_D1_F1_IP $R3_D1_F1_IP $D1_F0 $R2_D1_F0_IP" ;;
+    "$R3_HOST")  # Rank 3 <-> Rank 1 (D0 via R2, D1 via R0)
+      echo "$R1_D0_F0_IP $R2_D0_F0_IP $D0_F1 $R3_D0_F1_IP"
+      echo "$R1_D1_F1_IP $R0_D1_F1_IP $D1_F0 $R3_D1_F0_IP" ;;
+  esac
+}
+
+route_commands() {  # host -> the ip commands that set its routes
+  routes_for "$1" | while read -r dst via dev src; do
+    echo "ip route replace $dst/32 via $via dev $dev src $src"
+  done
+}
+
 clear_tc() {
   for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
     tc filter del dev "$dev" ingress pref 100 2>/dev/null || true
@@ -118,31 +144,24 @@ case "$ACTION" in
     done
     bump_hairpin_queues
     clear_tc
+    route_commands "$HOST" | sh -e
     if [ "$HOST" = "$R0_HOST" ]; then
       # Rank 0 <-> Rank 2 (D0 via R1, D1 via R3); Rank 0 hairpins R1 <-> R3 on D1
-      ip route replace "${R2_D0_F1_IP}/32" via "$R1_D0_F1_IP" dev "$D0_F0" src "$R0_D0_F0_IP"
-      ip route replace "${R2_D1_F0_IP}/32" via "$R3_D1_F0_IP" dev "$D1_F1" src "$R0_D1_F1_IP"
       add_hairpin_pair "$D1_F0" "$D1_F1" "$R0_D1_F1_MAC" "$R3_D1_F0_MAC"
       add_hairpin_pair "$D1_F1" "$D1_F0" "$R0_D1_F0_MAC" "$R1_D1_F1_MAC"
       start_tx_tag "${IB_D0_F0}:${R2_D0_F1_IP}" "${IB_D1_F1}:${R2_D1_F0_IP}"
     elif [ "$HOST" = "$R1_HOST" ]; then
       # Rank 1 <-> Rank 3 (D0 via R2, D1 via R0); Rank 1 hairpins R0 <-> R2 on D0
-      ip route replace "${R3_D0_F1_IP}/32" via "$R2_D0_F1_IP" dev "$D0_F0" src "$R1_D0_F0_IP"
-      ip route replace "${R3_D1_F0_IP}/32" via "$R0_D1_F0_IP" dev "$D1_F1" src "$R1_D1_F1_IP"
       add_hairpin_pair "$D0_F1" "$D0_F0" "$R1_D0_F0_MAC" "$R2_D0_F1_MAC"
       add_hairpin_pair "$D0_F0" "$D0_F1" "$R1_D0_F1_MAC" "$R0_D0_F0_MAC"
       start_tx_tag "${IB_D0_F0}:${R3_D0_F1_IP}" "${IB_D1_F1}:${R3_D1_F0_IP}"
     elif [ "$HOST" = "$R2_HOST" ]; then
       # Rank 2 <-> Rank 0 (D0 via R1, D1 via R3); Rank 2 hairpins R1 <-> R3 on D0
-      ip route replace "${R0_D0_F0_IP}/32" via "$R1_D0_F0_IP" dev "$D0_F1" src "$R2_D0_F1_IP"
-      ip route replace "${R0_D1_F1_IP}/32" via "$R3_D1_F1_IP" dev "$D1_F0" src "$R2_D1_F0_IP"
       add_hairpin_pair "$D0_F1" "$D0_F0" "$R2_D0_F0_MAC" "$R3_D0_F1_MAC"
       add_hairpin_pair "$D0_F0" "$D0_F1" "$R2_D0_F1_MAC" "$R1_D0_F0_MAC"
       start_tx_tag "${IB_D0_F1}:${R0_D0_F0_IP}" "${IB_D1_F0}:${R0_D1_F1_IP}"
     elif [ "$HOST" = "$R3_HOST" ]; then
       # Rank 3 <-> Rank 1 (D0 via R2, D1 via R0); Rank 3 hairpins R0 <-> R2 on D1
-      ip route replace "${R1_D0_F0_IP}/32" via "$R2_D0_F0_IP" dev "$D0_F1" src "$R3_D0_F1_IP"
-      ip route replace "${R1_D1_F1_IP}/32" via "$R0_D1_F1_IP" dev "$D1_F0" src "$R3_D1_F0_IP"
       add_hairpin_pair "$D1_F0" "$D1_F1" "$R3_D1_F1_MAC" "$R2_D1_F0_MAC"
       add_hairpin_pair "$D1_F1" "$D1_F0" "$R3_D1_F0_MAC" "$R0_D1_F1_MAC"
       start_tx_tag "${IB_D0_F1}:${R1_D0_F0_IP}" "${IB_D1_F0}:${R1_D1_F1_IP}"
@@ -162,6 +181,9 @@ case "$ACTION" in
       ip route del "${ip}/32" 2>/dev/null || true
     done
     echo "[$HOST] Hardware ConnectX-7 hairpin rules, TX tagger, and host routes removed"
+    ;;
+  print-routes)  # no root: what `up` and start.sh run on ${2:-this host}
+    route_commands "${2:-$HOST}"
     ;;
   status)
     echo "=== [$HOST] cx7_tx_tag daemon ==="
@@ -189,7 +211,7 @@ case "$ACTION" in
     done
     ;;
   *)
-    echo "Usage: sudo bash $0 {up|down|status}"
+    echo "Usage: sudo bash $0 {up|down|status} | bash $0 print-routes [HOST]"
     exit 2
     ;;
 esac

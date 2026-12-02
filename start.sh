@@ -76,6 +76,26 @@ fi
 # Optional lossless ConnectX-7 hardware ASIC hairpin
 if [ "$USE_HAIRPIN" = "1" ]; then
   ARGS+=("--setenv" "DSGB10_RING_DIRECT=3" "--setenv" "DSGB10_RING_RSBAL=1")
+  # The opposite-rank QPs need hairpin's host routes. Another stack on these Sparks (sparkglm) routes
+  # some of the same addresses its own way, and then rank 3 fails with "qp rtr: Connection timed out"
+  # and the others with "peer closed". Re-apply them on every start; `ip route replace` is idempotent.
+  HAIRPIN_SH="$ROOT/networking/setup-nic-hairpin.sh"
+  export HAIRPIN_CONF="${HAIRPIN_CONF:-$ROOT/networking/hairpin.conf}"
+  test -f "$HAIRPIN_CONF" || { echo "ERROR: Missing $HAIRPIN_CONF (bash networking/generate-hairpin-conf.sh ./fleet.conf), or set USE_HAIRPIN=0"; exit 1; }
+  for r in 0 1 2 3; do
+    host=$(. "$HAIRPIN_CONF"; eval echo "\$R${r}_HOST")
+    cmds=$(bash "$HAIRPIN_SH" print-routes "$host")
+    [ -n "$cmds" ] || { echo "ERROR: no hairpin routes for '$host' in $HAIRPIN_CONF"; exit 1; }
+    if [ "$host" = "$(hostname -s)" ]; then
+      run=(sudo -n sh -e)
+    else
+      dest=$(. "$FLEET"; eval echo "\${RANK${r}_SSH:-}")
+      run=(ssh -o BatchMode=yes -o ConnectTimeout=10 "${dest:-$host}" 'sudo -n sh -e')
+    fi
+    printf '%s\n' "$cmds" | "${run[@]}" ||
+      { echo "ERROR: could not set the hairpin routes on $host (needs passwordless sudo for ip), or set USE_HAIRPIN=0"; exit 1; }
+  done
+  echo "Hairpin routes set on all 4 Sparks"
 fi
 
 case "$PROFILE" in
