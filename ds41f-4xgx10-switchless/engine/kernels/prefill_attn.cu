@@ -1090,7 +1090,7 @@ __device__ __forceinline__ void finish_pair_f(float& x0, float& x1, int d, const
   }
 }
 
-template <bool kOutFp8>
+template <int kOutFmt>
 __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, kg = w >> 1, dg = w & 1, g = lane >> 2, t = lane & 3;
@@ -1285,7 +1285,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
         const float dd = hh ? d1 : d0;
-        if constexpr (kOutFp8) {
+        if constexpr (kOutFmt > 0) {
           float fx[16];
           float mx = 0.f;
 #pragma unroll
@@ -1300,17 +1300,28 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
             mx = fmaxf(mx, fmaxf(fabsf(y0), fabsf(y1)));
           }
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-          const uint32_t sb = act_scale_byte(mx);
-          uint32_t qv[4] = {0, 0, 0, 0};
-#pragma unroll
-          for (int k = 0; k < 4; ++k)
-#pragma unroll
-            for (int b = 0; b < 4; ++b) qv[k] |= quant_e4m3(fx[4 * k + b], sb) << (8 * b);
-          uint8_t* oq = reinterpret_cast<uint8_t*>(a.out);
-          uint8_t* os = oq + (size_t)a.rows * (4 * kHeads * kHead);
           const size_t hrow = ((size_t)r * 4 + hg) * kHeads + g + 8 * hh;
-          *reinterpret_cast<uint4*>(oq + hrow * kHead + dbase) = make_uint4(qv[0], qv[1], qv[2], qv[3]);
-          if ((t & 1) == 0) os[hrow * (kHead / 32) + (dbase >> 5)] = (uint8_t)sb;
+          if constexpr (kOutFmt == 2) {
+            const uint32_t sb = act_scale_byte_fp4(mx);
+            const float inv = __uint_as_float((254u - sb) << 23);
+            const uint32_t q0 = quant8_e2m1(fx, inv);
+            const uint32_t q1 = quant8_e2m1(fx + 8, inv);
+            uint8_t* oq4 = reinterpret_cast<uint8_t*>(a.out);
+            uint8_t* os4 = oq4 + (size_t)a.rows * (4 * kHeads * (kHead / 2));
+            *reinterpret_cast<uint2*>(oq4 + hrow * (kHead / 2) + (dbase >> 1)) = make_uint2(q0, q1);
+            if ((t & 1) == 0) os4[hrow * (kHead / 32) + (dbase >> 5)] = (uint8_t)sb;
+          } else {
+            const uint32_t sb = act_scale_byte(mx);
+            uint32_t qv[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+#pragma unroll
+              for (int b = 0; b < 4; ++b) qv[k] |= quant_e4m3(fx[4 * k + b], sb) << (8 * b);
+            uint8_t* oq = reinterpret_cast<uint8_t*>(a.out);
+            uint8_t* os = oq + (size_t)a.rows * (4 * kHeads * kHead);
+            *reinterpret_cast<uint4*>(oq + hrow * kHead + dbase) = make_uint4(qv[0], qv[1], qv[2], qv[3]);
+            if ((t & 1) == 0) os[hrow * (kHead / 32) + (dbase >> 5)] = (uint8_t)sb;
+          }
         } else {
           uint32_t wv[8];
 #pragma unroll
@@ -1412,14 +1423,15 @@ void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const flo
 
 void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                         attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                        cudaStream_t s, int win_lo, bool out_fp8, const int* seg_base) {
+                        cudaStream_t s, int win_lo, int out_fmt, const int* seg_base) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
     CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
     CUDA_CHECK(cudaFuncSetAttribute(attn_p32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
     return n;
   }();
   static const int mode = [] {
@@ -1444,10 +1456,12 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
   a.out = out;
   a.seg_base = seg_base;
   const int rg = std::min(rows, std::max(1, nsm / 2));
-  if (out_fp8)
-    attn_p32_nvf4_kernel<true><<<rg * 2, kThreads, k32Smem, s>>>(a);
+  if (out_fmt == 2)
+    attn_p32_nvf4_kernel<2><<<rg * 2, kThreads, k32Smem, s>>>(a);
+  else if (out_fmt == 1)
+    attn_p32_nvf4_kernel<1><<<rg * 2, kThreads, k32Smem, s>>>(a);
   else if (mode >= 3)
-    attn_p32_nvf4_kernel<false><<<rg * 2, kThreads, k32Smem, s>>>(a);
+    attn_p32_nvf4_kernel<0><<<rg * 2, kThreads, k32Smem, s>>>(a);
   else
     attn_p32_kernel<<<rg * 2, kThreads, k32Smem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());

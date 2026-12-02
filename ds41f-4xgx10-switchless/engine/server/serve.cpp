@@ -382,6 +382,7 @@ struct Session {
   // snapshot's from end_dec_lo on; window snapshots holding the encoder layers' rings only
   int dec_lo = 0, end_dec_lo = 0;
   std::vector<int> enc_snaps;
+  std::vector<fe::ImageSpan> img_spans;  // Wave 11E: image spans in hist for collision-free vision prefix reuse
   double t_used = 0;  // unix time of its last request (kept sessions age out by it)
   // WARM (DSGB10_REUSE_EXACT): positions [0, pf) of the history hold what the prefill path computed (a cold
   // prefill's bits); from pf on they are the decode step's (generated tokens, a step of prompt rows)
@@ -764,7 +765,7 @@ class Server {
     std::vector<std::pair<uint64_t, uint64_t>> ram;  // (used, id): the sessions in device memory
     int old = 0, before = 0;
     for (auto it = sess_.begin(); it != sess_.end();) {
-      if (wall - it->second.t_used > o_.keep_age_s) {
+      if (wall - it->second.t_used > o_.keep_age_s || !it->second.img_spans.empty()) {
         v.push_back({kStFree, it->second.h, 0, 0});
         it = sess_.erase(it);
         ++old;
@@ -1230,8 +1231,9 @@ class Server {
       f.t_start = now_s();
       f.sp.temperature = h.temperature;
       f.sp.top_p = h.top_p;
-      f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 30) - 1), h.temperature, h.top_p,
+      f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 29) - 1), h.temperature, h.top_p,
                                         (h.flags & fe::kFlagSeed) != 0);
+      if (h.flags & fe::kFlagExact) f.sp.top_k |= model::ops::kSampExact;
       f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
       if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
@@ -1498,8 +1500,9 @@ class Server {
     f.sp.top_p = h.top_p;
     // couple (DSGB10_GSAMPLE): the Gumbel-path bit rides in top_k (model.h); without the variable this is the old value
     // (a top-k of 2^30 or more keeps every token either way)
-    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 30) - 1), h.temperature, h.top_p,
+    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 29) - 1), h.temperature, h.top_p,
                                       (h.flags & fe::kFlagSeed) != 0);
+    if (h.flags & fe::kFlagExact) f.sp.top_k |= model::ops::kSampExact;
     f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
     // stack4: a request that wants logprobs keeps the full head (the certified head gives the argmax, not the partition sum)
     if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
@@ -1557,7 +1560,24 @@ class Server {
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
-    const int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
+    int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
+    // Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span (start/rows/hash)
+    if (src && (!src->img_spans.empty() || !f.rq.spans.empty())) {
+      const size_t ncmp = std::max(src->img_spans.size(), f.rq.spans.size());
+      for (size_t k = 0; k < ncmp; ++k) {
+        const bool ha = k < src->img_spans.size(), hb = k < f.rq.spans.size();
+        if (ha && hb && src->img_spans[k].start == f.rq.spans[k].start &&
+            src->img_spans[k].rows == f.rq.spans[k].rows && src->img_spans[k].hash == f.rq.spans[k].hash)
+          continue;
+        int cut = p;
+        if (ha) cut = std::min(cut, (int)src->img_spans[k].start);
+        if (hb) cut = std::min(cut, (int)f.rq.spans[k].start);
+        p = std::max(0, cut);
+        break;
+      }
+      for (const fe::ImageSpan& sp : f.rq.spans)
+        if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
+    }
     const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
     const int lvl = reuse_exact();
@@ -1620,6 +1640,7 @@ class Server {
     S->used = ++clock_;
     S->t_used = unix_now();
     S->hist.assign(prompt.begin(), prompt.begin() + q);
+    S->img_spans = f.rq.spans;
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
@@ -1683,9 +1704,15 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
-      if (!f.rq.spans.empty()) images(f.rq);
+      bool need_imgs = false;
+      for (const fe::ImageSpan& sp : f.rq.spans)
+        if ((int)(sp.start + sp.rows) > q) { need_imgs = true; break; }
+      if (need_imgs) images(f.rq);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
+    bool clear_imgs = false;
+    for (const fe::ImageSpan& sp : f.rq.spans)
+      if ((int)(sp.start + sp.rows) > q) { clear_imgs = true; break; }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
     int pos = q;
     model::SampleOut first{};
@@ -1743,7 +1770,7 @@ class Server {
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
     }
-    if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
+    if (clear_imgs) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
       c.op = kCmdImages;
       c.n = 0;

@@ -171,7 +171,7 @@ struct Model::Impl {
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
   uint64_t* ctl_h;           // pinned [2]: rank 0's 128-bit control word (lo, hi)
   uint32_t* samp_ctr;        // device: the sampler's completion count
-  int32_t* dsml_state = nullptr;  // device [2 * kMaxUnits]: per-slot active DSML (pos, tok) for exact tool calls
+  int32_t* dsml_state = nullptr;  // device [4 * kMaxUnits]: per-slot DSML [0..2U) & <think> [2U..4U) (pos, tok) for exact tool/reasoning calls
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows
@@ -345,7 +345,7 @@ struct Model::Impl {
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
-                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
+                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, bool fp4_ffn = false);
   void index_p(int L, int a, int M);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)

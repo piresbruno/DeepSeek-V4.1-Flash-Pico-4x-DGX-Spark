@@ -3,21 +3,23 @@
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1017-0f172a?style=flat-square&labelColor=000000" alt="Model">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
-  <img src="https://img.shields.io/badge/prefill-16.4K%20tok%2Fs%20cold%20%7C%203.47M%20cached-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
-  <img src="https://img.shields.io/badge/decode-249--267%201u%20%7C%20521%20COPY%20%7C%201,744%20OFF%20%7C%201,452%20ON-16a34a?style=flat-square&labelColor=000000" alt="Decode">
-  <img src="https://img.shields.io/badge/context-1M%20tokens%20(96%20slots,%200%20spill)-7c3aed?style=flat-square&labelColor=000000" alt="Context">
+  <img src="https://img.shields.io/badge/prefill-17.5K%20tok%2Fs%20cold%20%7C%203.49M%20cached-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
+  <img src="https://img.shields.io/badge/decode-257--282%201u%20%7C%201,860%20SLO%20%7C%202,015%20copies-16a34a?style=flat-square&labelColor=000000" alt="Decode">
+  <img src="https://img.shields.io/badge/context-1M%20tokens%20(126%20slots,%200%20swap)-7c3aed?style=flat-square&labelColor=000000" alt="Context">
+  <img src="https://img.shields.io/badge/API%20%2F%20AIME-150%2F150%20API%20%7C%2028%2F30%20AIME-0891b2?style=flat-square&labelColor=000000" alt="API & AIME">
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
 
-Complete, reproducible **4× NVIDIA DGX Spark** recipe and standalone **Pico v2 (`spark-max` Wave 10)** fork for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (official or Keys-abliterated `wo_b` L10–35 overlay) over a **switchless 200G ConnectX-7 RoCEv2 ring**:
+Complete, reproducible **4× NVIDIA DGX Spark** recipe and standalone **Pico v2 (`spark-max` Wave 11)** fork for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (official or Keys-abliterated `wo_b` L10–35 overlay) over a **switchless 200G ConnectX-7 RoCEv2 ring**:
 
-- **16,383 tok/s** cold prefill at 36K (`16,326` at 64K ON, **`16,198` at 128K**, **`16,143` at 256K**, `15,781` at 512K), **14,894 tok/s** at 813K, and **14,552 tok/s** at **~1M (`960,944` tokens in 66.0 s)** — **0.277 s cached TTFT** (`99.96%` prefix hit, **3.47M eff tok/s**, **238.3× speedup**).
-- **1,743.9 tok/s OFF (`c=96`, sub-1 s `972.8 ms` p95!) & 1,451.8 tok/s ON (`c=96`, `1,235.7 ms` p95) (`1,629.0 tok/s` `bench_t distinct 96`, `1,859.9 tok/s` `copies 96`, `1,492.0` `distinct 72`) with 100% exact batch argmax (`DSGB10_RELAX_BATCH=0`) — passing Goodput SLO at ALL 19 concurrency levels (`1 → 96` streams) on BOTH Thinking OFF (`20.3 tok/s` mean / `18.8` min) AND Thinking ON (`16.1 tok/s` mean / `15.5` min)!** Single-user decode reaches **249.3 tok/s** std OFF (**210.9** ON, **256.3 median / 267.4 peak** code), **520.6 tok/s** decode (**488.6–515.3** E2E) verbatim file edits & OpenAI `prediction` (`+62%` via 96-slot exact-solo `DSGB10_COPY=1`), **`c=2` dip eliminated (`240.3` std / `263.1` `bt`)**, **1,103.3 tok/s** @ 32u, and **1,344.5 tok/s** @ 48u.
-- **100%-Lossless Packed Cold + Warm-Prefix & Packed CED Burst Prefill (`ee83678` + `d33bb5e`):** Extends `kCmdBatchPrefill` to both cold bursts (`<=1024` tok, **`6.64×` lower mixed-length p99 TTFT**: `5,175 → 783 ms`) AND warm shared-system-prompt bursts via exact 40-layer warm packed prefill + **Packed CED (`kFlagPrefillCed=128`)** — cutting **16-agent 7.1K shared-prefix p95 TTFT by `4.40×` (`3,261 → 742 ms`)** and **wall time `2.43×`** with **`16/16` exact factual recall** (`8.1–11.3K tok/s`).
-- **96-Slot Concurrency with `+2.02 GiB` MORE Free VRAM/Rank & Zero Swap at 1M (`89dab0a`):** Scales `kMaxSlots = kMaxSess = kMaxEnts = kWideEnts = 96` (`1× 1M + 95× 64K = 111 <= kMaxUnits=112`, `DSGB10_WIDE=576`, chunked wide Markov), freeing **`+2.02 GiB` MORE VRAM/rank** (`5.42 GiB` free on rank 0 at idle) and running **196.8 tok/s** decode at **960,944 tokens** with **`456.94 / 512 GiB` peak unified RAM (`-5.44 GiB` vs Wave 9!)** and **`0.0 MiB` swap** across all 4 Sparks.
-- **Wave 10E Fused `ffn_norm+gate_8` & `q_norm+wqb_4` (`f1a4526`) — `-40.0%` Lower Decode KL & All-Time High IQ:** Eliminates 74 kernel launches/step (`0`-bit diff vs unfused) while matching the lossless baseline's 256-thread `cgate` RMSNorm order — slashing matched-prefix decode KL **`-40.0%` (`0.1766 → 0.1061 nats`)**, improving PPL (`1.6181 → 1.5636`), lifting exact greedy prefix match **`+50.6%` (`7.9 → 11.9 tok`)**, and achieving **all-time highs on MMLU-Pro (`88.0%` paired OFF / `82.5%` 200-OFF), GSM8K (`97.5%`), HumanEval (`96.3%` — `158/164` @ `580.2 tok/s`), RULER (`100%` MN, QA & near-AGG), and `100%` JSON & Tools (`0` DSML leaks)**!
+- **17,190 tok/s** cold prefill at 36K (**17,549 tok/s** raw / **17,020 tok/s** std at 128K, **17,162 tok/s** at 198K, **16,643 tok/s** at 256K, **16,269 tok/s** at 512K, **15,273 tok/s** at 813K), and **14,640 tok/s** at **~1M (`960,944` tokens in 65.6 s)** via Blackwell `128×128×128` 3-stage MXFP4 GEMMs (`DSGB10_PF_DENSE_FP4=12`, `DSGB10_PF_MHC_R=16`) — **0.275 s cached TTFT** (`100.0%` prefix hit, **3.49M eff tok/s**, **238.4× speedup**) at bit-exact `0.02097` prefill KL!
+- **2,015.3 tok/s** `bench_t copies 126` & **1,860.2 tok/s Goodput OFF @ `c=126`** (`17.6 tok/s` mean / `15.3` min, `1.28 s` TTFT p95 — **passing Goodput SLO at ALL 23 concurrency levels `1 → 126` streams!**) and **1,474.4 tok/s Goodput ON @ `c=104` SLO PASS (`1,549.1` peak @ `c=126`, `1.74 s` p95)** with 100% exact batch argmax (`DSGB10_RELAX_BATCH=0`, `DSGB10_WIDE=640`, `DSGB10_DRAFT_FP4=111`, `DSGB10_WIDE_FP4=15`, `DSGB10_WIDE_PIPE=4`)! Single-user decode reaches **244.2 tok/s** std OFF (**257.4 median / 281.6 peak** code), **520.6 tok/s** verbatim file edits & OpenAI `prediction` (`+62%`), and **199.6–211.3 tok/s** decode at **813K–961K context**.
+- **150/150 (100.0%) OpenAI API, Tools, JSON & Logprobs Conformance (`a71a53a` + `079651a`):** Wired `logprobs`/`top_logprobs` (`0..=20`), `GET /v1/models/{id}` + strict `model` 400/404 validation, strict OpenAI schema validation, `parallel_tool_calls: false` enforcement, zero-buffering streaming + non-streaming markdown fence stripping (`JsonFenceFilter`), and wire `FLAG_EXACT` / device `kSampExact` forcing exact sampling on every `response_format: json_object` / `json_schema` request (`0` DSML leaks, `100%` valid JSON).
+- **28/30 (93.3%) AIME 2025 & AIME 2024 Math @ `c=8` (`27/30` @ `c=1`) — Zero Wrong Answers Across 90 Solves (`bdff4b7`):** Per-slot GPU `DSGB10_THINK_EXACT=1` guard enforces exact argmax inside `<think>...</think>` while preserving full `MOE_PRUNE` + `OEA` speed — lifting AIME 2025 `c=8` from `23/30 → 28/30` (`407.3 tok/s`, matching the lossless 1120 recipe at 4× the concurrency!), AIME 2025 `c=1` `25/30 → 27/30` (`159.5 avg / 198.5 peak tok/s`), and AIME 2024 `c=8` `28/30` (`370.8 tok/s`) with `83/83 (100.0%)` accuracy on every completed solve (`0` errors).
+- **126-Slot Concurrency, Dual-1M Profile & Collision-Free Vision Prefix Caching (`0d71887`):** Scales to `126` slots (`1× 1M + 125× 64K = 141 <= 144` units, `439.5–446.2 GiB` peak RAM, `0.0 MiB` swap & `10.6–12.9 GiB` OS `MemAvailable` @ `961K`), supports tunable **`SLOTS=82 BIG_SLOTS=2`** (`2× 1M + 80× 64K` verified with 2 simultaneous 77K requests in `9.00 s`), and adds collision-free multi-turn Vision Prefix Caching + inline ViT LRU cache (**`3.11×–7.63×`** faster warm image follow-ups, `0.135–0.141 s` TTFT, `0` hash collisions).
+- **100%-Lossless Packed Cold + Warm-Prefix / Packed CED Burst Prefill (`ee83678` + `d33bb5e`):** Cuts 8-way mixed-length cold burst p99 TTFT **`6.64×`** (`5,175 → 783 ms`) and 16-agent 7.1K shared-system-prompt warm burst p95 TTFT **`4.40×`** (`3,261 → 742 ms`, `16/16` exact recall).
 - **Hardware ConnectX-7 ASIC Hairpin (`DSGB10_RING_DIRECT=3`):** Eliminates CPU relays on a switchless 4-Spark ring (`2.30 µs` 2-hop RDMA latency, `13.0 GB/s` per domain, **0 drops / 0 software packets**).
-- **Two one-line profiles in `.env`:** `PROFILE=max-speed` (default — Wave 10 `1,743.9` OFF & `1,451.8` ON @ 96u exact-argmax goodput, `0.0210` / `0.1061` nats KL) and `PROFILE=lossless` (strictly exact FP16/BF16 attention & decode, `0.0000` KL, `DSGB10_WIDE_BF16RS=0`, keeping lossless ConnectX-7 hairpin, `HEAD_GEMM=1`, `WIDE_PIPE=2`, `WIDE_ATTN_PIPE=2`, `COPY=1` exact-solo, `DRAFT_FP4=47`, 96 slots / `WIDE=576`, 100%-lossless packed cold & warm/CED burst prefill, adaptive `WIDE_ATTN_SPLITS=1`, `accept_wide`, and `RSB=16,8,8`).
+- **Two one-line profiles in `.env`:** `PROFILE=max-speed` (default — Wave 11 `1,860.2` OFF @ 126u / `2,015` copies / `1,474.4` ON @ 104u, `17.5K` cold prefill, `150/150` API, `28/30` AIME, exact `0.0210` / `0.1061` nats KL) and `PROFILE=lossless` (strictly exact FP16/BF16 attention & decode, `0.0000` KL, keeping lossless ConnectX-7 hairpin, `HEAD_GEMM=1`, `WIDE_PIPE=4`, `WIDE_ATTN_PIPE=2`, `COPY=1` exact-solo, `DRAFT_FP4=111`, 126 slots / `WIDE=640`, vision prefix caching, and lossless packed cold + warm/CED burst prefill).
 
 Full benchmark report & raw telemetry: [results/BENCHMARK_REPORT.md](results/BENCHMARK_REPORT.md) · [results/full-bench.json](results/full-bench.json) · [results/kl_comparison.json](results/kl_comparison.json).  
 Upstream Pico v2 documentation: [docs/UPSTREAM_PICO_README.md](docs/UPSTREAM_PICO_README.md) · [ds41f-4xgx10-switchless/README.md](ds41f-4xgx10-switchless/README.md).
@@ -26,17 +28,18 @@ Upstream Pico v2 documentation: [docs/UPSTREAM_PICO_README.md](docs/UPSTREAM_PIC
 
 ## Headline Performance Progression
 
-| Workload | Pico v2 Base (`922dddb1`) | Wave 7B (`8fdcb2b`) | Wave 8 (`4364327`) | Wave 9 (`7cf112d`) | **Wave 10 `spark-max` (`f1a4526`)** | Gain vs v2 Base |
+| Workload | Pico v2 Base (`922dddb1`) | Wave 8 (`4364327`) | Wave 9 (`7cf112d`) | Wave 10 (`f1a4526`) | **Wave 11 `spark-max` (`079651a`)** | Gain vs v2 Base |
 |---|---:|---:|---:|---:|---:|---:|
-| Active slots / RAM store / Swap | `16` / 7.47 GiB | `60` / 12.00 GiB | `60` + `COPY=1` | `72` + `COPY=1` | **`96` (`111/112` units, `+2.02 GiB` free VRAM) / `0.0 MiB` swap** | **6.0× slots** |
-| Cold prefill, 36K / 128K / 256K | 10,293 / — / — | 16.6K / 16.2K / 16.2K | 16.6K / 16.0K / 16.0K | 16.4K / 15.4K / 15.4K | **16,383 / 16,198 / 16,143 tok/s** | **+59.2%** |
-| Cold / Cached prefill, ~1M (`961K`) | — | 14,562 / `0.275 s` | 14,525 / `0.280 s` | 14,538 / `0.277 s` | **14,552 (`66.0 s`) / `0.277 s` (3.47M eff, `196.8` dec)** | **238.3×** cached |
-| 1-user Std OFF / ON / `COPY` edit | 84–147 / — / — | 247.9 / 206 / 305 | 257.5 / 207 / 485–493 | 259.4 / 202 / 485–510 | **249.3 / 210.9 / 489–521 tok/s** (`+62%` edit!) | **+70%–254%** |
-| 16-agent 7.1K warm burst p95 TTFT | — | `3,261 ms` | `3,261 ms` | `3,261 ms` | **`742 ms`** (`796 ms` @ 9.3K, `16/16` recall, Packed CED) | **4.40× lower TTFT** |
-| 2-user / 4-user / 8-user (`std` OFF) | — / — / 340 | 228 / 318 / 499 | 233 / 320 / 501 | 234.9 / 317.1 / 508.7 | **240.3 / 333.8 / 530.1 tok/s** *(dip eliminated!)* | **+56%** @ 8u |
-| **Max Goodput OFF (`standard_bench` SLO PASS)** | — *(16-slot cap)* | 1,404.6 @ 60u | 1,449.2 @ 56u | 1,562.3 @ 72u (`0.761 s`) | **`1,743.9` tok/s @ 96u (`0.973 s` p95, `1,629` `bt` / `1,860` copies)** | **6.0× cap / +181.6 vs W9** |
-| **Max Goodput ON (`standard_bench` SLO PASS)** | — *(16-slot cap)* | 1,139.4 @ 60u | 1,156.0 @ 60u | 1,289.3 @ 72u (`0.989 s`) | **`1,451.8` tok/s @ 96u (ALL 96u PASS, `1.236 s` p95)** | **6.0× cap / +162.5 vs W9** |
-| Matched-Prefix Decode KL vs Lossless | `0.0000` | `0.1800 nats` | `0.1766 nats` | `0.1766 nats` | **`0.1061 nats` (`-40.0%`!), `1.5636` PPL, `96.3%` HumanEval** | Best speed + IQ |
+| Active slots / Dual-1M / Swap @ 961K | `16` / — | `60` + `COPY=1` | `72` + `COPY=1` | `96` (`0.0 MiB`) | **`126` (`141/144` u; or `82` w/ `2×1M`) / `0.0 MiB` swap** | **7.9× slots** |
+| Cold prefill, 36K / 128K / 198K–256K | 10,293 / — / — | 16.6K / 16.0K / 16.0K | 16.4K / 15.4K / 15.4K | 16.4K / 16.2K / 16.1K | **17,190 / 17,549 (`17.0K` std) / 17,162 tok/s** | **+67.0%** |
+| Cold / Cached prefill, ~1M (`961K`) | — | 14,525 / `0.280 s` | 14,538 / `0.277 s` | 14,552 / `0.277 s` | **14,640 (`65.6 s`) / `0.275 s` (3.49M eff, `199.6` dec)** | **238.4×** cached |
+| 1-user Code / Std OFF / `COPY` edit | 147 / 84 / — | 258 / 258 / 485–493 | 259 / 259 / 485–510 | 256–267 / 249 / 489–521 | **257.4–281.6 / 244.2 / 489–521 tok/s** | **+75%–254%** |
+| OpenAI API + Tools + JSON Suite | ~108/131 | ~108/131 | ~108/131 | 107/150 | **`150/150 (100.0%)`** (`FLAG_EXACT` + `JsonFenceFilter` + logprobs) | **100% API** |
+| AIME 2025 `c=8` / `c=1` & AIME 2024 `c=8` | — | 23/30 / 25/30 | 23/30 / 25/30 | 23/30 / 25/30 | **`28/30` (`407 tok/s`) / `27/30` (`160 tok/s`) & `28/30` AIME24 (`0` wrong)** | **+5 pts @ `c=8`** |
+| Vision Multi-Turn Follow-Up TTFT | cold (~1.0 s) | cold (~1.0 s) | cold (~1.0 s) | cold (~1.0 s) | **`0.135–0.141 s` (`3.11×–7.63×` faster, `0` hash collisions)** | **Up to 7.6×** |
+| **Max Goodput OFF (`standard_bench` SLO PASS)** | — *(16-slot cap)* | 1,449.2 @ 56u | 1,562.3 @ 72u | 1,743.9 @ 96u | **`1,860.2` tok/s @ 126u (ALL 1..126 PASS, `1.28 s` p95; `2,015.3` copies 126)** | **7.9× cap / +116 vs W10** |
+| **Max Goodput ON (`standard_bench` SLO PASS)** | — *(16-slot cap)* | 1,156.0 @ 60u | 1,289.3 @ 72u | 1,451.8 @ 96u | **`1,474.4` tok/s @ 104u SLO PASS (`1,549.1` peak @ 126u)** | **+22.6 vs W10** |
+| Cold KL vs Lossless / IQ Suites | `0.0000` | `0.0210` / `0.1766` | `0.0210` / `0.1766` | `0.0210` / `0.1061` | **`0.0210` / `0.1061 nats` (`1.5636` PPL) · `83.0%` MMLU / `96.5%` GSM8K / `95.1%` HE** | Exact KL preserved |
 
 ---
 
@@ -109,7 +112,7 @@ sudo bash ~/dsgb10/setup-nic-hairpin.sh status   # verify skip_sw in_hw rules + 
 ./smoke.sh
 ```
 
-OpenAI-compatible endpoint: **`http://<RANK0_IP>:8888/v1`** (Bearer token in `$HOME/api-key`, served model ID `DeepSeek-V4.1-Flash-1017`, `1,048,576` max context, **96 concurrent slots**).
+OpenAI-compatible endpoint: **`http://<RANK0_IP>:8888/v1`** (Bearer token in `$HOME/api-key`, served model ID `DeepSeek-V4.1-Flash-1017`, `1,048,576` max context, **126 concurrent slots** or `SLOTS=82 BIG_SLOTS=2` dual-1M profile).
 
 Day-to-day controls:
 - `./status.sh` — service health, `/v1/models`, 4-node unified RAM, ConnectX-7 hardware counters.

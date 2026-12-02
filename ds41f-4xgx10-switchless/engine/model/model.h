@@ -38,7 +38,7 @@ using ops::SampleOut;
 // are picked by the request's own noise. Greedy requests are never on it.
 int gsample_mode();  // model.cu: DSGB10_GSAMPLE, read once
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
-  int32_t k = top_k > 0 ? (top_k < ops::kSampGumbel ? top_k : ops::kSampGumbel - 1) : 0;
+  int32_t k = top_k > 0 ? (top_k < ops::kSampExact ? top_k : ops::kSampExact - 1) : 0;
   const int mode = gsample_mode();
   if (mode <= 0) return top_k > 0 ? k : top_k;
   const bool trunc = k > 0 || top_p < 1.f;

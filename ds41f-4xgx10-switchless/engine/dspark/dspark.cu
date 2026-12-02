@@ -326,7 +326,7 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
 
 // Wide single-read FP8 Markov kernel: 505 CTAs read mhead/mscale ONCE per chunk of <= kMarkovChunk entries
 // (41.5 KB static smem <= 48 KB; 1 launch for n<=72, 2 L2-hit passes for 73..96), skipping dead dl write.
-constexpr int kMarkovChunk = 72;
+constexpr int kMarkovChunk = 64;
 __global__ void __launch_bounds__(256) markov_wide_kernel(int j, int q0, int m, const int* ids, const Cand* gcand,
                                                           const uint16_t* membed, const uint8_t* mhead,
                                                           const uint8_t* mscale, const float* logits,
@@ -1138,6 +1138,7 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
       S4 = s4;
     };
     if (dfp4 & 16) mk4(w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, w_.main_proj_4, w_.main_proj_4s);
+    if ((dfp4 & 64) && w_.head8) mk4(w_.head8, w_.head8_s, kVocabRank, kDim, w_.head4_l3, w_.head4_l3s);
     for (int i = 0; i < kBlocks; ++i) {
       BlockW& bw = w_.b[i];
       if (dfp4 & 1) {
@@ -1649,6 +1650,12 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
     for (int q = 0; q < p.n; ++q)
       dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)q * ndb * kDim, ndb, w_.head4, w_.head4_s, vrows_, kDim,
                          b.blogits + (size_t)q * ndb * kVocabRank, ch8, s);
+  } else if (w_.head4_l3 && R > head4_maxr && vrows_ == kVocabRank) {
+    // Wave 11C: 488-TFLOPS MXFP4 x MXFP4 drafter batch head (82.7 MB vs 165.4 MB FP8, 100% output-lossless)
+    uint8_t* hq4 = reinterpret_cast<uint8_t*>(b.bqb);  // free here: [kWideRows][8192] bf16 >= R * 2720 B
+    uint8_t* hs4 = hq4 + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);
+    dsk::quant_mxf4_perm_p(bf(b.bhxn), R, kDim, hq4, hs4, s);
+    dsk::gemm_mxf4_k64_f32_p(hq4, hs4, R, w_.head4_l3, w_.head4_l3s, kVocabRank, kDim, b.blogits, s);
   } else if (w_.head8 && R > brows && vrows_ == kVocabRank) {
     // wide64: the FP8 head as one GEMM over every entry's rows (the head read once, not once per 3 entries)
     dsk::gemm_fp8w_f32_p(bf(b.bhxn), R, w_.head8, w_.head8_s, kVocabRank, kDim, b.blogits, s);
@@ -1773,7 +1780,21 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     }
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
            b.bwts, true);
-    dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
+    static const int wide_moe_bm = [] {
+      const char* e = std::getenv("DSGB10_WIDE_MOE_BM");
+      int v = e ? std::atoi(e) : 64;
+      return (v == 16 || v == 32) ? v : 64;
+    }();
+    dsk::MoePCfg dsh;
+    dsh.tile_rows = wide_moe_bm;
+    if (w.moe.sh_w1_4 && w.moe.sh_w3_4 && w.moe.sh_w2_4) {
+      uint8_t* s4q = reinterpret_cast<uint8_t*>(b.bqb);  // free during FFN: [kWideRows][8192] bf16 >= R * 2720 B
+      uint8_t* s4s = s4q + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);
+      dsk::quant_mxf4_perm_p(bf(b.by), R, kDim, s4q, s4s, s);
+      dsh.sh_xq4 = s4q;
+      dsh.sh_xs4 = s4s;
+    }
+    dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s, dsh);
     comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }

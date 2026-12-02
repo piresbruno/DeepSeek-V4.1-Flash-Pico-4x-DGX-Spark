@@ -45,11 +45,15 @@ struct PLayer {
   uint8_t *woa = nullptr, *soa = nullptr;         // wo_a [8192][4096] (L1), scales
   uint8_t *wob_all = nullptr, *sob_all = nullptr; // wo_b [5120][8192] (L1, K-interleaved), scales
   uint8_t *wqb_4 = nullptr, *sqb_4 = nullptr;     // Wave 5B: L3 MXFP4 prefill dense (L=2..19)
+  uint8_t *woa_4 = nullptr, *soa_4 = nullptr;     // Wave 11D: L3 MXFP4 DP wo_a (PF_DENSE_FP4 bit 2)
   uint8_t *wob_4 = nullptr, *sob_4 = nullptr;
   float* sink = nullptr;                          // [64]
   // DP=4 encoder shared expert (DSGB10_PF_SH=1, layers 0..19): overlapped with FFN all-gather
   uint8_t *sh_w1 = nullptr, *sh_s1 = nullptr, *sh_w3 = nullptr, *sh_s3 = nullptr;
   uint8_t *sh_w2 = nullptr, *sh_s2 = nullptr;     // [5120][2304] (L1, K-interleaved), scales
+  // Wave 11D: L3 MXFP4 DP shared expert (PF_DENSE_FP4 bit 8, L=2..19, 488T + saves 0.30 GiB/rank)
+  uint8_t *sh_w1_4 = nullptr, *sh_s1_4 = nullptr, *sh_w3_4 = nullptr, *sh_s3_4 = nullptr;
+  uint8_t *sh_w2_4 = nullptr, *sh_s2_4 = nullptr;
 };
 
 struct Prefill {

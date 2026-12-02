@@ -263,6 +263,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
                                      cudaMemcpyDeviceToDevice, st));
       }
       if (p.dense_fp4 && L >= 2) {
+        static const int wqb_minl = std::getenv("DSGB10_PF_WQB_MINL") ? std::atoi(std::getenv("DSGB10_PF_WQB_MINL")) : 2;
         auto mk4 = [&](uint8_t*& W8, uint8_t*& S8, int N, int K, uint8_t*& W4, uint8_t*& S4) {
           W4 = dalloc<uint8_t>((size_t)N * K / 2);
           S4 = dalloc<uint8_t>((size_t)N * K / 32);
@@ -271,7 +272,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
           cudaFree(W8); cudaFree(S8);
           W8 = nullptr; S8 = nullptr;
         };
-        if (p.dense_fp4 & 1) mk4(g.wqb, g.sqb, kRanks * kQ, kQLora, g.wqb_4, g.sqb_4);
+        if ((p.dense_fp4 & 1) && L >= wqb_minl) mk4(g.wqb, g.sqb, kRanks * kQ, kQLora, g.wqb_4, g.sqb_4);
+        if ((p.dense_fp4 & 2) && p.woa_fp8 && (p.dense_fp4 & 4))
+          mk4(g.woa, g.soa, kRanks * kOPart, kWoaK, g.woa_4, g.soa_4);
         if ((p.dense_fp4 & 4) && p.woa_fp8) mk4(g.wob_all, g.sob_all, kDim, kRanks * kOPart, g.wob_4, g.sob_4);
       }
     }
@@ -298,6 +301,19 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
                                      cudaMemcpyDeviceToDevice, st));
         CUDA_CHECK(cudaMemcpy2DAsync(g.sh_s2 + r * srow_p, srow_f, tmp_sob + r * sslice, srow_p, srow_p, kDim / 32,
                                      cudaMemcpyDeviceToDevice, st));
+      }
+      if ((p.dense_fp4 & 8) && p.moe_fp4 && L >= 2) {
+        auto mk4 = [&](uint8_t*& W8, uint8_t*& S8, int N, int K, uint8_t*& W4, uint8_t*& S4) {
+          W4 = dalloc<uint8_t>((size_t)N * K / 2);
+          S4 = dalloc<uint8_t>((size_t)N * K / 32);
+          dsk::quant_fp8_to_mxf4_l3(W8, S8, W4, S4, N, K, st);
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          cudaFree(W8); cudaFree(S8);
+          W8 = nullptr; S8 = nullptr;
+        };
+        mk4(g.sh_w1, g.sh_s1, kRanks * kInterPart, kDim, g.sh_w1_4, g.sh_s1_4);
+        mk4(g.sh_w3, g.sh_s3, kRanks * kInterPart, kDim, g.sh_w3_4, g.sh_s3_4);
+        mk4(g.sh_w2, g.sh_s2, kDim, kRanks * kInterPart, g.sh_w2_4, g.sh_s2_4);
       }
     }
     if (engram_layer(L) && store) {
@@ -474,7 +490,7 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
 // takes yraw = hc_pre(out, pre) without a norm).
 void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb,
                              const float* pre, bf16* out, int nL, int nh, float* pre_out, float* post_out,
-                             float* comb_out) {
+                             float* comb_out, bool fp4_ffn) {
   Prefill& p = *pf;
   dsk::HcBoundary b;
   b.sub = U(sub), b.res = U(res), b.post = post, b.comb = comb, b.pre = pre, b.y = U(out);
@@ -483,7 +499,14 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
     const LayerW& w = lw[nL];
     b.fn_parts = w.p_hcfn[nh], b.scale = w.hc_scale[nh], b.base = w.hc_base[nh];
     b.norm_w = U(nh ? w.ffn_norm : w.attn_norm);
-    b.x_out = U(p.y), b.xq = p.yq + (size_t)p.r0 * kDim, b.xs = p.ys + (size_t)p.r0 * (kDim / 32);
+    b.x_out = U(p.y);
+    if (fp4_ffn) {
+      b.xq4 = p.yq4 + (size_t)p.r0 * (kDim / 2);
+      b.xs4 = p.ys4 + (size_t)p.r0 * (kDim / 32);
+    } else {
+      b.xq = p.yq + (size_t)p.r0 * kDim;
+      b.xs = p.ys + (size_t)p.r0 * (kDim / 32);
+    }
     b.pre_out = pre_out, b.post_out = post_out, b.comb_out = comb_out;
   }
   dsk::hc_boundary_p(b, M, st);
@@ -609,11 +632,15 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     comm::allgather_multi(ch, ag, 1 + ncomp, p.cs, kRsBlocks);
     if (pr) prof_rec(p, Prefill::kPrQproj, st);
     if (n > 0) {
-      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
       if (g.wqb_4) {
-        dsk::quant_mxf4_perm_p(p.qr, n, kQLora, p.qq, p.qs, st);
-        dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
+        // Wave 11D: fused 1-read RMSNorm(1280) + MXFP4 (in p.qr scratch) + simultaneous FP8 p.qq/p.qs on idx_src layers!
+        uint8_t* q4 = reinterpret_cast<uint8_t*>(p.qr);
+        uint8_t* s4 = q4 + (((size_t)n * (kQLora / 2) + 255) & ~(size_t)255);
+        dsk::rmsnorm_1280_mxf4(p.qa + (size_t)r0 * kQLora, w.q_norm, n, kNormEps, q4, s4,
+                               idx_src(L) ? p.qq : nullptr, idx_src(L) ? p.qs : nullptr, st);
+        dsk::gemm_mxf4_k64_p(q4, s4, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
       } else {
+        attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
         dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
         const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
         dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
@@ -636,11 +663,13 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
     const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
     if (n > 0) {
-      if (p.dp_attn32)
+      if (p.dp_attn32) {
+        const int out_fmt = g.woa_4 ? 2 : (p.woa_fp8 ? 1 : 0);
         dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0),
-                                p.woa_fp8);
-      else
+                                out_fmt);
+      } else {
         dsk::sparse_attn_dp_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
+      }
     }
     ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
     for (const auto& sn : snaps) {
@@ -650,7 +679,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     if (pr) prof_rec(p, Prefill::kPrWoa, st);
     if (n > 0) {
-      if (p.woa_fp8) {
+      if (g.woa_4) {
+        const uint8_t* oq4 = reinterpret_cast<const uint8_t*>(p.o);
+        const uint8_t* os4 = oq4 + (size_t)n * (kRanks * (kQ / 2));
+        dsk::gemm_mxf4_woa_p(oq4, os4, n, g.woa_4, g.soa_4, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st);
+      } else if (p.woa_fp8) {
         const uint8_t* oq = reinterpret_cast<const uint8_t*>(p.o);
         const uint8_t* os = oq + (size_t)n * (kRanks * kQ);
         dsk::gemm_woa_fp8_p(oq, os, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st,
@@ -666,7 +699,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
       }
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
-      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L >= 2 && L < 20 &&
+                           (!p.dp_sh || g.sh_w1_4 != nullptr);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, fp4_ffn);
     } else if (pr) {
       prof_rec(p, Prefill::kPrWob, st);
       prof_rec(p, Prefill::kPrAttnBnd, st);
@@ -811,8 +846,9 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool dp_sh = p.dp_sh && L < 20 && !fuses;
   const bool moe_fp4 = p.moe_fp4 && L < 20 && !fuses && p.moe_at > 0;
   const PLayer& g = p.pl[L];
+  const bool had_fp4 = moe_fp4 && p.dp_attn && L >= 2 && L < 20 && (!dp_sh || g.sh_w1_4 != nullptr);
   if (pr) prof_rec(p, Prefill::kPrAgFfn, st);
-  if (moe_fp4 && n > 0)
+  if (moe_fp4 && !had_fp4 && n > 0)
     dsk::quant_mxf4_perm_p(p.y, n, kDim, p.yq4 + (size_t)r0 * (kDim / 2), p.ys4 + (size_t)r0 * (kDim / 32), st);
   // every row's act_quant (half-size MXFP4 when moe_fp4) and routes for the MoE
   const comm::AgSeg ag[4] = {
@@ -827,10 +863,17 @@ void Model::Impl::ffn_p(int L, int M) {
     cs_after(p, st, 0);
     comm::allgather_multi(ch, ag, 4, p.cs, pf_rsb()[3]);
     if (n > 0) {
-      dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
-                             g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
-      const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub, kDim};
-      dsk::gemm_fp8_p(p.shq_dp, p.shs_dp, n, &sh2, 1, kRanks * kInterPart, st);
+      if (g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4 && moe_fp4) {
+        dsk::gemm_mxf4_swiglu_p(p.yq4 + (size_t)r0 * (kDim / 2), p.ys4 + (size_t)r0 * (kDim / 32), n,
+                                g.sh_w1_4, g.sh_s1_4, g.sh_w3_4, g.sh_s3_4, kRanks * kInterPart, kDim,
+                                p.shq_dp, p.shs_dp, st);
+        dsk::gemm_mxf4_k64_p(p.shq_dp, p.shs_dp, n, g.sh_w2_4, g.sh_s2_4, kDim, kRanks * kInterPart, p.sh_sub, st);
+      } else {
+        dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
+                               g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
+        const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub, kDim};
+        dsk::gemm_fp8_p(p.shq_dp, p.shs_dp, n, &sh2, 1, kRanks * kInterPart, st);
+      }
     }
     rs_join(p, st);
   } else {
@@ -1090,7 +1133,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     ops::step_in(in_h, in_ctr, fb, in_d, st);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, kDecodeRows, dsml_state);
     n_steps = n + 1;
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
@@ -1271,15 +1314,21 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
         }
         tk = p.topk[0];
       }
-      if (p.dp_attn32)
+      if (p.dp_attn32) {
+        const int out_fmt = g.woa_4 ? 2 : (p.woa_fp8 ? 1 : 0);
         dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, lin_win, ckv, tk, kmax, g.sink, U(p.o),
-                                st, 0, p.woa_fp8, p.seg_base + r0);
-      else
+                                st, 0, out_fmt, p.seg_base + r0);
+      } else {
         dsk::sparse_attn_dp_p(U(p.q), p.pos + r0, n, tab, lin_win, ckv, tk, kmax, g.sink, U(p.o),
                               st, 0, p.seg_base + r0);
+      }
     }
     if (n > 0) {
-      if (p.woa_fp8) {
+      if (g.woa_4) {
+        const uint8_t* oq4 = reinterpret_cast<const uint8_t*>(p.o);
+        const uint8_t* os4 = oq4 + (size_t)n * (kRanks * (kQ / 2));
+        dsk::gemm_mxf4_woa_p(oq4, os4, n, g.woa_4, g.soa_4, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st);
+      } else if (p.woa_fp8) {
         const uint8_t* oq = reinterpret_cast<const uint8_t*>(p.o);
         const uint8_t* os = oq + (size_t)n * (kRanks * kQ);
         dsk::gemm_woa_fp8_p(oq, os, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st,
@@ -1293,7 +1342,9 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
         const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
         dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
       }
-      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L >= 2 && L < 20 &&
+                           (!p.dp_sh || g.sh_w1_4 != nullptr);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, fp4_ffn);
     }
     return;
   }
@@ -1674,7 +1725,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, N, head, kVocabPart, kDim, logits, nullptr, chead, st);
   else
     dsk::gemv_bf16_norm(yraw, norm_w, kNormEps, N, head, kVocabPart, kDim, logits, nullptr, chead, st);
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(N));
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(N), dsml_state);
   n_steps = n_step + 1;
   CUDA_CHECK(cudaEventRecord(ev_end[ev_slot], st));
   return n_step;

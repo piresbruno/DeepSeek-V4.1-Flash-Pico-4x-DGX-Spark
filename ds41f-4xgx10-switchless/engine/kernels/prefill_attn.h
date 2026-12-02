@@ -30,7 +30,7 @@ void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const flo
 // across 32 query heads simultaneously.
 void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                         attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                        cudaStream_t s, int win_lo = 0, bool out_fp8 = false, const int* seg_base = nullptr);
+                        cudaStream_t s, int win_lo = 0, int out_fmt = 0, const int* seg_base = nullptr);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
@@ -82,7 +82,8 @@ struct HcBoundary {
   uint16_t* y = nullptr;              // [rows][4][5120]; null: not written (layer 20's projection of
                                       // the rows before the CED replay needs only x)
   uint16_t* x_out = nullptr;          // [rows][5120]
-  uint8_t *xq = nullptr, *xs = nullptr;  // e4m3 [rows][5120], ue8m0 [rows][160]
+  uint8_t *xq = nullptr, *xs = nullptr;    // e4m3 [rows][5120], ue8m0 [rows][160]
+  uint8_t *xq4 = nullptr, *xs4 = nullptr;  // Wave 11D: fused lane-matched MXFP4 [rows][2560], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
 };

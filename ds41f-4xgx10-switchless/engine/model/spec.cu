@@ -150,11 +150,17 @@ __global__ void k_spec_dyn(const ops::SpecState* ss, cudaGraphConditionalHandle 
 // After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts, its
 // rows below pos_end); then the step is published.
 __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv,
-                            ops::SampleOut* outs, const float* cf) {
+                            ops::SampleOut* outs, const float* cf, const int32_t* dsml_state, float think_thresh) {
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
   const int P = ss->pos0 + ss->count;
   const int maxk = min(min(ops::kDrafts, in->max_drafts), in->pos_end - 1 - P);
+  float eff_thresh = in->thresh;
+  if (dsml_state && think_thresh > eff_thresh) {
+    const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
+    if (dsml_state[2 * kMaxUnits + u] == P && dsml_state[3 * kMaxUnits + u] == ss->bonus)
+      eff_thresh = think_thresh;
+  }
   int k = 0;
   if (in->gate == ops::kGateRatio) {
     // a step emits 1 + its accepted drafts, and d_1 .. d_n are all accepted with probability survival[n - 1]
@@ -165,9 +171,9 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
       if (r > best) best = r, k = n;
     }
   } else if (in->gate == ops::kGateMarginal) {
-    while (k < maxk && surv[k] >= in->thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
+    while (k < maxk && surv[k] >= eff_thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
   } else {
-    while (k < maxk && surv[k] >= in->thresh) ++k;
+    while (k < maxk && surv[k] >= eff_thresh) ++k;
   }
   ss->next_rows = 1 + k;
   ss->next_pos0 = P;
@@ -1116,7 +1122,16 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     sp.draft->probe(in_d->probe, st);
     k_probe_out<<<1, 128, 0, st>>>(in_d, sp.draft->probe_out(), out_h);
   }
-  k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw());
+  static const float think_thresh = [] {
+    const char* te = getenv("DSGB10_THINK_EXACT");
+    if ((te ? atoi(te) : 1) & 1) {
+      const char* e = getenv("DSGB10_THINK_THRESH");
+      return e ? (float)atof(e) : 0.0f;
+    }
+    return 0.f;
+  }();
+  k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(),
+                                dsml_state, think_thresh);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;

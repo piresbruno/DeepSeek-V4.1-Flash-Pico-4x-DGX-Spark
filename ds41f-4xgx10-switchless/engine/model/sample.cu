@@ -120,7 +120,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
                                                      const StepIn* in, const uint64_t* ctl, SampleOut* outs,
                                                      int32_t* fb, uint32_t* counter, SpecState* ss, float relax,
                                                      float lpmin, float relax_maxt, float relax_tgap, int norep,
-                                                     float relax_b, float lpmin_b, int32_t* dsml_state) {
+                                                     float relax_b, float lpmin_b, int32_t* dsml_state,
+                                                     bool dsml_guard, bool think_guard, float think_gap,
+                                                     float think_lpmin) {
   __shared__ float sv[32];
   __shared__ int si[32];
   __shared__ int hist[257];
@@ -149,13 +151,14 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const float T = sp.temperature;                                                                           \
   const bool greedy = !(T > 0.f);                                                                           \
   const float invT = greedy ? 1.f : 1.f / T;                                                                \
-  const int top_k = sp.top_k > 0 ? (sp.top_k & (kSampGumbel - 1)) : 0; /* couple: the bit is not a top-k */ \
+  const int top_k = sp.top_k > 0 ? (sp.top_k & (kSampExact - 1)) : 0; /* couple+exact: flag bits are not top-k */ \
   const bool gum = !greedy && sp.top_k > 0 && (sp.top_k & kSampGumbel) != 0;                                \
+  const bool force_exact = sp.top_k > 0 && (sp.top_k & kSampExact) != 0;                                    \
   const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);                                              \
   const int n_top = min(max(sp.n_top, 0), kTopLogprobs);                                                    \
   const bool cand = trunc || n_top > 0;                                                                     \
   const int pos = in->pos[b];                                                                               \
-  (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k;
+  (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k, (void)force_exact;
   for (int j = 0; j < PER; ++j) {
   const int b = blockIdx.x + j * G;
   ROW_PARAMS
@@ -255,7 +258,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       float dl = -INFINITY;
       const bool is_batch = in->sbatch != 0;
       const float eff_relax = is_batch ? relax_b : relax;
-      const bool relax_row = eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool relax_row = !force_exact && eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
       const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
       if (relax_row && ss && in->spec == kSpecVerify && has_next_draft) {
         const int d = in->tokens[b + 1];
@@ -391,7 +394,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const bool is_batch = in->sbatch != 0;
       const float eff_relax = is_batch ? relax_b : relax;
       const float eff_lpmin = is_batch ? lpmin_b : lpmin;
-      const bool relax_row = eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool relax_row = !force_exact && eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
       const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
       if (relax_row && has_next_draft && (!greedy || tok == Mi)) {
         float D = -INFINITY;
@@ -403,23 +406,37 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           // and never relax once a session enters a DSML tool-call block (128825 = ｜DSML｜).
           const bool special_tok = (d <= 1 || d >= 128799 || tok <= 1 || tok >= 128799);
           bool in_dsml = false;
-          if (!special_tok && d != tok && dsml_state) {
+          bool in_think = false;
+          if (!special_tok && d != tok && dsml_state && (dsml_guard || think_guard)) {
             const int my_sess = in->sess[b];
             int r0 = is_batch ? b : 0;
             if (is_batch) {
               while (r0 > 0 && in->sess[r0 - 1] == my_sess) --r0;
             }
             const int u0 = min(max(in->slot[r0], 0), kMaxUnits - 1);
-            const int dp = dsml_state[u0];
-            if (dp >= 0 && dp == in->pos[r0] && dsml_state[kMaxUnits + u0] == in->tokens[r0]) {
-              in_dsml = true;
-            } else {
-              for (int j = r0; j <= b; ++j) {
-                if (in->tokens[j] == 128825) { in_dsml = true; break; }
+            if (dsml_guard) {
+              const int dp = dsml_state[u0];
+              if (dp >= 0 && dp == in->pos[r0] && dsml_state[kMaxUnits + u0] == in->tokens[r0]) {
+                in_dsml = true;
+              } else {
+                for (int j = r0; j <= b; ++j) {
+                  if (in->tokens[j] == 128825) { in_dsml = true; break; }
+                }
               }
             }
+            if (!in_dsml && think_guard) {
+              const int tp = dsml_state[2 * kMaxUnits + u0];
+              bool th = (tp >= 0 && tp == in->pos[r0] && dsml_state[3 * kMaxUnits + u0] == in->tokens[r0]);
+              for (int j = r0; j <= b; ++j) {
+                const int tj = in->tokens[j];
+                if (tj == 128821) th = true;
+                else if (tj == 128822 || tj == 1) th = false;
+              }
+              in_think = th;
+            }
           }
-          if (d != tok && !special_tok && !in_dsml) {
+          const bool think_ok = !in_think || (think_gap > 0.f && (M - D <= think_gap) && (D * invT - logZ >= think_lpmin));
+          if (d != tok && !special_tok && !in_dsml && think_ok) {
             bool rep = false;
             if (norep > 0) {
               const int u = min(max(in->slot[b], 0), kMaxUnits - 1);
@@ -507,6 +524,18 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           } else if (was || t_out == 1) {
             dsml_state[u] = -1;
           }
+          bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                     dsml_state[3 * kMaxUnits + u] == in->tokens[r]);
+          if (in->tokens[r] == 128821) th = true;
+          else if (in->tokens[r] == 128822 || in->tokens[r] == 1) th = false;
+          if (t_out == 128821) th = true;
+          else if (t_out == 128822 || t_out == 1) th = false;
+          if (th) {
+            dsml_state[2 * kMaxUnits + u] = p0 + 1;
+            dsml_state[3 * kMaxUnits + u] = t_out;
+          } else {
+            dsml_state[2 * kMaxUnits + u] = -1;
+          }
         }
       }
       o.rows = R;
@@ -564,6 +593,21 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           } else if (was || saw_eos) {
             dsml_state[u] = -1;
           }
+          bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                     dsml_state[3 * kMaxUnits + u] == in->tokens[r0]);
+          for (int j = 0; j <= nk; ++j) {
+            const int tin = in->tokens[r0 + j], tout = vfb[r0 + j];
+            if (tin == 128821) th = true;
+            else if (tin == 128822 || tin == 1) th = false;
+            if (tout == 128821) th = true;
+            else if (tout == 128822 || tout == 1) th = false;
+          }
+          if (th) {
+            dsml_state[2 * kMaxUnits + u] = p0 + nk + 1;
+            dsml_state[3 * kMaxUnits + u] = vfb[r0 + nk];
+          } else {
+            dsml_state[2 * kMaxUnits + u] = -1;
+          }
         }
       }
       o.rows = R;
@@ -610,6 +654,21 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       } else if (was || saw_eos) {
         dsml_state[u] = -1;
       }
+      bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                 dsml_state[3 * kMaxUnits + u] == in->tokens[0]);
+      for (int j = 0; j <= n; ++j) {
+        const int tin = in->tokens[j], tout = vfb[j];
+        if (tin == 128821) th = true;
+        else if (tin == 128822 || tin == 1) th = false;
+        if (tout == 128821) th = true;
+        else if (tout == 128822 || tout == 1) th = false;
+      }
+      if (th) {
+        dsml_state[2 * kMaxUnits + u] = p0 + n + 1;
+        dsml_state[3 * kMaxUnits + u] = vfb[n];
+      } else {
+        dsml_state[2 * kMaxUnits + u] = -1;
+      }
     }
     o.rows = n + 1;
     o.pos0 = in->pos[0];
@@ -645,7 +704,23 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     const char* e = getenv("DSGB10_DSML_EXACT");
     return !e || atoi(e) != 0;
   }();
-  int32_t* dstate = dsml_exact ? dsml_state : nullptr;
+  static const int think_exact_mask = [] {
+    const char* e = getenv("DSGB10_THINK_EXACT");
+    int v = e ? atoi(e) : 1;
+    if (v) fprintf(stderr, "sample: DSGB10_THINK_EXACT=%d (exact/tight sampling inside <think>...</think>)\n", v);
+    return v;
+  }();
+  static const float think_lpmin = [] {
+    const char* e = getenv("DSGB10_THINK_RELAX_P");
+    return (e && atof(e) > 0.) ? (float)log(atof(e)) : 1.f;
+  }();
+  static const float think_gap = [] {
+    const char* e = getenv("DSGB10_THINK_RELAX_GAP");
+    if (e && atof(e) > 0.) return (float)atof(e);
+    return think_lpmin <= 0.f ? 0.5f : 0.f;
+  }();
+  const bool think_guard = (think_exact_mask & 1) != 0;
+  int32_t* dstate = (dsml_exact || think_exact_mask != 0) ? dsml_state : nullptr;
   // c1fast: DSGB10_RELAX=G (logit gap) and/or DSGB10_RELAX_P=P (the draft's probability floor); either on turns the
   // relaxed accept on, both must hold when both are set
   static const float lpmin = [] {
@@ -687,13 +762,16 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
   if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
-                 counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate);
+                 counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate, dsml_exact,
+                 think_guard, think_gap, think_lpmin);
   else if (max_rows == kDecodeRows)
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
-                 fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate);
+                 fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate, dsml_exact,
+                 think_guard, think_gap, think_lpmin);
   else if (max_rows == kMaxRows)
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
-                 outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate);
+                 outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate, dsml_exact,
+                 think_guard, think_gap, think_lpmin);
   else
     die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
 }

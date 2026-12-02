@@ -9,9 +9,9 @@ namespace model::ops {
 // wide64 (docs/wide64.md): a batch spec step of R > kDecodeRows rows runs the switch body of the smallest bucket
 // that holds it, its rows past R pad rows (copies of row R - 1, masked from every state write). Bodies 0 .. 15: R
 // rows exactly; 16 + i: kWideBuckets[i] rows.
-constexpr int kNumWideBuckets = 28;
+constexpr int kNumWideBuckets = 30;
 __host__ __device__ inline int wide_bucket_rows(int i) {
-  const int b[kNumWideBuckets] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 544, 576};
+  const int b[kNumWideBuckets] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640};
   return b[i];
 }
 __host__ __device__ inline int spec_body(int R) {  // the switch body of a step of R rows
