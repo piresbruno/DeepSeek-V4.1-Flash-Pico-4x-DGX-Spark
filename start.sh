@@ -32,6 +32,15 @@ WIDE_ROWS="${WIDE_ROWS:-640}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
 
+# Under the irori agent with usage capture on, the agent's capture proxy owns the public port (0.0.0.0:<proxy>)
+# and hands this script PORT=<a free loopback port> for the engine. Binding LISTEN_PORT from .env as well
+# fails with "Address already in use" until the supervisor gives up. Follow the agent: loopback only, its port.
+if [ -n "${PORT:-}" ]; then
+  echo "PORT=$PORT given (irori capture proxy in front): dsfront on 127.0.0.1:$PORT, not ${LISTEN_ADDR// /,}:$LISTEN_PORT"
+  LISTEN_ADDR=127.0.0.1
+  LISTEN_PORT=$PORT
+fi
+
 TOKENIZER="$DATA_DIR/ckpt-official/tokenizer.json"
 [ "$MODEL_VARIANT" = "abliterated" ] && [ -f "$DATA_DIR/ckpt-ablit/tokenizer.json" ] && TOKENIZER="$DATA_DIR/ckpt-ablit/tokenizer.json"
 
