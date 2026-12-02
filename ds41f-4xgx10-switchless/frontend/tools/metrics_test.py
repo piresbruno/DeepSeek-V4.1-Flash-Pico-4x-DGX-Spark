@@ -20,6 +20,9 @@ import tempfile
 import time
 
 
+# dsfront answers 400 without a model and 404 for any name but its --model-name
+MODEL = "metrics-test"
+
 def send_frame(peer, kind, payload):
     peer.sendall(struct.pack("<IHH", len(payload), kind, 0) + payload)
 
@@ -62,7 +65,7 @@ def exercise(port, peer, reader, token):
             time.sleep(0.01)
 
     def post(client, content, stream=False):
-        client.request("POST", "/v1/chat/completions", json.dumps({"stream": stream, "messages": [
+        client.request("POST", "/v1/chat/completions", json.dumps({"model": MODEL, "stream": stream, "messages": [
             {"role": "user", "content": content}]}), {"Content-Type": "application/json"})
 
     def chat(content):
@@ -179,7 +182,7 @@ def main(binary, tokenizer):
             spare.bind(("127.0.0.1", 0))
             port = spare.getsockname()[1]
         server = subprocess.Popen([binary, "serve", "--engine-socket", endpoint, "--tokenizer", tokenizer,
-                                   "--listen", f"127.0.0.1:{port}"])
+                                   "--listen", f"127.0.0.1:{port}", "--model-name", MODEL])
         try:
             peer, _ = listener.accept()
             with peer, peer.makefile("rb") as reader:
