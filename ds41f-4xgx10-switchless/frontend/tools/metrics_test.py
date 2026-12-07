@@ -64,13 +64,13 @@ def exercise(port, peer, reader, token):
             assert time.monotonic() < deadline, "expected metrics were not observed"
             time.sleep(0.01)
 
-    def post(client, content, stream=False):
+    def post(client, content, stream=False, **extra):
         client.request("POST", "/v1/chat/completions", json.dumps({"model": MODEL, "stream": stream, "messages": [
-            {"role": "user", "content": content}]}), {"Content-Type": "application/json"})
+            {"role": "user", "content": content}], **extra}), {"Content-Type": "application/json"})
 
-    def chat(content):
+    def chat(content, **extra):
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=6)) as client:
-            post(client, content)
+            post(client, content, **extra)
             reply = client.getresponse()
             return reply.status, json.load(reply)
 
@@ -135,6 +135,24 @@ def exercise(port, peer, reader, token):
         samples = get_samples()
         assert completed(samples) == (prompt + length, 2 + length, 0.07, 2, 2, 0.022, 2, 0.046, 2, 0.046, 4), f"cached prefix clamp, TPOT counts tokens: {samples}"
 
+        # --thinking-reserve: thinking cut off by Length continues as a second SUBMIT of one request.
+        before = samples
+        reserved = executor.submit(chat, "thinking reserve", chat_template_kwargs={"thinking": True}, max_tokens=64)
+        request, length = submit_frame(reader)
+        tokens(request, [token] * 2)
+        done(request, 1, length, 2, 2, 70_000)
+        request, resumed = submit_frame(reader)
+        assert resumed > length + 2, "phase 2 resubmits the prompt, phase 1's tokens and the wrap-up"
+        assert get_samples()["context_tokens"] == resumed, "the request holds its context across phases"
+        tokens(request, [token] * 3)
+        wait_for_samples(lambda now: now["context_tokens"] == resumed + 3)
+        done(request, 0, resumed, length + 2, 3, 30_000)
+        assert reserved.result()[0] == 200
+        samples = get_samples()
+        delta = tuple(round(b - a, 6) for a, b in zip(completed(before), completed(samples)))
+        assert delta == (length, 2, 0.1, 1, 1, 0.022, 1, 0.046, 1, 0.046, 5), f"both phases, one request: {delta}"
+        assert samples["context_tokens"] == 0, samples
+
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as client:
         post(client, "abandoned stream", stream=True)
         request, length = submit_frame(reader)
@@ -182,7 +200,8 @@ def main(binary, tokenizer):
             spare.bind(("127.0.0.1", 0))
             port = spare.getsockname()[1]
         server = subprocess.Popen([binary, "serve", "--engine-socket", endpoint, "--tokenizer", tokenizer,
-                                   "--listen", f"127.0.0.1:{port}", "--model-name", MODEL])
+                                   "--listen", f"127.0.0.1:{port}", "--model-name", MODEL,
+                                   "--thinking-reserve", "64", "--thinking-reserve-min", "1"])
         try:
             peer, _ = listener.accept()
             with peer, peer.makefile("rb") as reader:
