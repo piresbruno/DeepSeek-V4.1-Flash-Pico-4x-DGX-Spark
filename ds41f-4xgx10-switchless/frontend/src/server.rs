@@ -1301,6 +1301,11 @@ struct Gen {
     cont_flags: u32,
     loop_mode: bool,
     cached_phase1: Option<u32>,
+    /// the engine's figures summed over the request's submissions (the thinking reserve adds a second)
+    engine_queue: Duration,
+    engine_prefill: Duration,
+    engine_decode: Duration,
+    engine_tokens: u64,
     /// every id the engine sent (the session holds these)
     ids: Vec<u32>,
     /// ids that count as output (up to a stop string, a loop or a stop id)
@@ -1404,9 +1409,12 @@ impl Gen {
                 }
                 EngineEvent::Done(d) => {
                     self.done = true;
-                    // the engine is done with it: its tokens leave the in-flight context now
-                    self.context.take();
+                    self.engine_queue += Duration::from_micros(d.queue_us);
+                    self.engine_prefill += Duration::from_micros(d.prefill_us);
+                    self.engine_decode += Duration::from_micros(d.decode_us);
+                    self.engine_tokens += u64::from(d.completion_tokens);
                     if d.reason == DoneReason::Error {
+                        self.context.take();
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
@@ -1475,6 +1483,10 @@ impl Gen {
                                     if in_reas {
                                         self.parser.push(wrap_text, out);
                                     }
+                                    // phase 2 holds the same context plus the injected wrap-up
+                                    if let Some(c) = &mut self.context {
+                                        c.grow(wrap_ids.len());
+                                    }
                                     let phase2_max = (extra_budget as usize).min(self.ctx_limit - total_len) as u32;
                                     let submit2 = Submit {
                                         req_id: 0,
@@ -1520,6 +1532,8 @@ impl Gen {
                             }
                         }
                     }
+                    // no further submission: its tokens leave the in-flight context now
+                    self.context.take();
                     if self.stopped.is_none() {
                         self.flush(out);
                     }
@@ -1561,10 +1575,10 @@ impl Gen {
                         completed.prompt_tokens += prompt;
                         completed.cached_tokens += u64::from(usage.cached).min(prompt);
                         completed.ttft += first_token - self.received_at;
-                        completed.prefill += Duration::from_micros(d.prefill_us);
-                        completed.queue += Duration::from_micros(d.queue_us);
-                        completed.decode += Duration::from_micros(d.decode_us);
-                        completed.decode_tokens += u64::from(d.completion_tokens);
+                        completed.prefill += self.engine_prefill;
+                        completed.queue += self.engine_queue;
+                        completed.decode += self.engine_decode;
+                        completed.decode_tokens += self.engine_tokens;
                         completed.count += 1;
                     }
                     if let Some(dir) = &self.app.cfg.dump_dir {
@@ -1746,6 +1760,10 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -
         cont_flags: base_flags,
         loop_mode: p.loop_mode,
         cached_phase1: None,
+        engine_queue: Duration::ZERO,
+        engine_prefill: Duration::ZERO,
+        engine_decode: Duration::ZERO,
+        engine_tokens: 0,
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
@@ -1958,6 +1976,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         cont_flags: FLAG_KEEP,
         loop_mode: p.loop_mode,
         cached_phase1: None,
+        engine_queue: Duration::ZERO,
+        engine_prefill: Duration::ZERO,
+        engine_decode: Duration::ZERO,
+        engine_tokens: 0,
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
