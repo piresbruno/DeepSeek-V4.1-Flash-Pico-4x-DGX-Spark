@@ -132,6 +132,7 @@ struct Link {
   ibv_qp* qp = nullptr;
   ibv_mr* mr = nullptr;
   ibv_mtu mtu = IBV_MTU_4096;
+  int gid_index = -1;  // of this link's own address, on this device (find_gid)
   PeerInfo me{}, peer{};
   uint32_t max_inline = 0;
   int unsignaled = 0;
@@ -209,17 +210,21 @@ void recv_all(int fd, void* p, size_t n) {
 
 // ---------------------------------------------------------------- RDMA setup
 
-// The GID as text: a RoCE v2 GID of an IPv4 address (::ffff:a.b.c.d) as that address.
-std::string gid_text(const uint8_t* g) {
-  static const uint8_t v4[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-  char s[INET6_ADDRSTRLEN] = "?";
-  if (!memcmp(g, v4, 12)) inet_ntop(AF_INET, g + 12, s, sizeof s);
-  else inet_ntop(AF_INET6, g, s, sizeof s);
-  return s;
+// The index of the RoCE v2 GID of address `want`, or -1. GID_INDEX (hint) is tried first, then the table: the
+// kernel may give an address another index when a link goes down and comes back, on one box and not the next.
+int find_gid(ibv_context* ctx, int hint, int table_len, const uint8_t want[16]) {
+  auto is = [&](int i) {
+    ibv_gid_entry e{};
+    return !ibv_query_gid_ex(ctx, 1, i, &e, 0) && e.gid_type == IBV_GID_TYPE_ROCE_V2 && !memcmp(e.gid.raw, want, 16);
+  };
+  if (is(hint)) return hint;
+  for (int i = 0; i < table_len; i++)
+    if (is(i)) return i;
+  return -1;
 }
 
-// The link's device must carry the fleet's address for it (`key`=`ip`) at the fleet's GID index: a check
-// that the fleet file describes this box, before anything waits on a neighbour.
+// The link's device must carry the fleet's address for it (`key`=`ip`) as a RoCE v2 GID: a check that
+// the fleet file describes this box, before anything waits on a neighbour.
 void open_link(Link& L, const char* devname, int gid_index, const std::string& ip, const std::string& key,
                const std::string& fleet_file, void* region, size_t bytes, uint32_t psn) {
   int n = 0;
@@ -257,26 +262,28 @@ void open_link(Link& L, const char* devname, int gid_index, const std::string& i
   ibv_port_attr pa{};
   if (ibv_query_port(L.ctx, 1, &pa)) die("%s: query_port", devname);
   L.mtu = pa.active_mtu;
-  ibv_gid gid;
-  if (ibv_query_gid(L.ctx, 1, gid_index, &gid)) die("%s: query_gid %d", devname, gid_index);
   uint8_t want[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
   if (inet_pton(AF_INET, ip.c_str(), want + 12) != 1)
     die("comm: %s: %s=%s is not an IPv4 address", fleet_file.c_str(), key.c_str(), ip.c_str());
-  if (memcmp(gid.raw, want, 16)) {
+  L.gid_index = find_gid(L.ctx, gid_index, pa.gid_tbl_len, want);
+  if (L.gid_index < 0) {
     char host[256] = {0};
     gethostname(host, sizeof host - 1);
-    die("comm: on %s, %s's GID %d is %s, but the fleet file %s has %s=%s: this box's link is not addressed as "
-        "the fleet file says, or this is not that rank's box",
-        host, devname, gid_index, gid_text(gid.raw).c_str(), fleet_file.c_str(), key.c_str(), ip.c_str());
+    die("comm: on %s, %s has no RoCE v2 GID for %s, which the fleet file %s gives as %s: this box's link is not "
+        "addressed as the fleet file says, or this is not that rank's box",
+        host, devname, ip.c_str(), fleet_file.c_str(), key.c_str());
   }
+  if (L.gid_index != gid_index)
+    fprintf(stderr, "comm: %s: %s is at GID %d, not GID_INDEX=%d: using %d\n", devname, ip.c_str(), L.gid_index,
+            gid_index, L.gid_index);
   L.me.qpn = L.qp->qp_num;
   L.me.psn = psn & 0xffffff;
   L.me.rkey = L.mr->rkey;
   L.me.base = (uint64_t)region;
-  memcpy(L.me.gid, gid.raw, 16);
+  memcpy(L.me.gid, want, 16);
 }
 
-void connect_link(Link& L, const char* devname, int gid_index) {
+void connect_link(Link& L, const char* devname) {
   ibv_qp_attr at{};
   at.qp_state = IBV_QPS_RTR;
   at.path_mtu = L.mtu;
@@ -286,7 +293,7 @@ void connect_link(Link& L, const char* devname, int gid_index) {
   at.min_rnr_timer = 12;
   at.ah_attr.is_global = 1;
   memcpy(at.ah_attr.grh.dgid.raw, L.peer.gid, 16);
-  at.ah_attr.grh.sgid_index = gid_index;
+  at.ah_attr.grh.sgid_index = L.gid_index;
   at.ah_attr.grh.hop_limit = 1;
   at.ah_attr.port_num = 1;
   if (ibv_modify_qp(L.qp, &at,
@@ -498,11 +505,11 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     }
     I.bootstrap();
     for (int d = 0; d < kDomains; d++) {
-      connect_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index);
-      connect_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index);
+      connect_link(I.to_next[d], F.next_dev[d].c_str());
+      connect_link(I.to_prev[d], F.prev_dev[d].c_str());
       if (I.direct) {
         const bool op = I.ring_opp && ((I.rank >= 2) ^ (d == 1));
-        connect_link(I.to_opp[d], (op ? F.prev_dev[d] : F.next_dev[d]).c_str(), F.gid_index);
+        connect_link(I.to_opp[d], (op ? F.prev_dev[d] : F.next_dev[d]).c_str());
       }
     }
   }

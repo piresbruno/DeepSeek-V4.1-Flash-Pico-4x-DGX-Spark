@@ -124,7 +124,7 @@ directory, unless a step says otherwise; the times are this project's. Each comm
   cabled as a directed ring of ConnectX-7 links: port f0 of rank r (the fleet file's `NEXT_DEV0` and
   `NEXT_DEV1`, its RDMA devices on PCI domains 0 and 2) to port f1 of rank r + 1 (`PREV_DEV0`,
   `PREV_DEV1`), and rank 3's f0 to rank 0's f1 ([ring.md](docs/ring.md#the-ring)). A link's ends have IPv4
-  addresses in a /24 of their own, with RoCE v2 GIDs at one index everywhere (`bash micro/ring_links.sh`).
+  addresses in a /24 of their own, each with a RoCE v2 GID (`bash micro/ring_links.sh`).
 - Every box as here: Ubuntu 24.04, kernel 7.0.0-1019-nvidia, driver 580.178.04, rdma-core 50, booted
   with `kho=off`, without which `ibv_reg_mr` fails (`grep -o kho=off /proc/cmdline` shows it; to set it,
   not run on this fleet during the review: `GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT kho=off"`
@@ -153,7 +153,7 @@ values have no spaces or quotes, and in a path a leading `~/` is the home on the
 
 | Key | What it is |
 |---|---|
-| `NEXT_DEV0`, `NEXT_DEV1`, `PREV_DEV0`, `PREV_DEV1`, `GID_INDEX` | port f0's RDMA devices on PCI domains 0 and 2 (to rank r + 1), and port f1's (from rank r − 1), the same names on every box; the RoCE v2 GID index of the links' addresses, the same on every device |
+| `NEXT_DEV0`, `NEXT_DEV1`, `PREV_DEV0`, `PREV_DEV1`, `GID_INDEX` | port f0's RDMA devices on PCI domains 0 and 2 (to rank r + 1), and port f1's (from rank r − 1), the same names on every box; the RoCE v2 GID index tried first for a link's address; a device that has it elsewhere uses that index |
 | `BIN_DIR`, `LOG_DIR`, `SERVICE_DIR`, `RING_LOCK` | on every box: the engine and `fleet.conf`, the ranks' logs, service.sh's state; on rank 0, in a directory that exists: the lock every job on the ring holds |
 | `RANK<r>_NAME`, `RANK<r>_HOSTNAME`, `RANK<r>_SSH` | the box's name in logs (optional); its `hostname`, by which a rank started without `--rank` finds itself; how rank 0 reaches ranks 1–3 (an address, or `user@host`) |
 | `RANK<r>_NEXT_IP0`, `RANK<r>_NEXT_IP1`, `RANK<r>_PREV_IP0`, `RANK<r>_PREV_IP1` | its addresses on the links to rank r + 1 and from rank r − 1, PCI domains 0 and 2; `PREV_IP0` also takes the start's TCP handshake (port 18620) |
@@ -162,8 +162,8 @@ values have no spaces or quotes, and in a path a leading `~/` is the home on the
 | `RANK<r>_SPILL` | its spill directory: the session store's disk tier and the kept sessions (`--disk-dir`) |
 
 Both refuse a line they cannot read and an unknown or repeated key, naming the file and the line. Before
-the ring starts, each rank checks the GID at `GID_INDEX` of its four devices against the addresses the
-file gives their links, and stops at a mismatch, naming the device, its GID, the key and the file. Then
+the ring starts, each rank looks up, on its four devices, the RoCE v2 GIDs of the addresses the file gives
+their links, and stops if one is missing, naming the device, the address, the key and the file. Then
 `engine/server/ring.sh engine/comm/run4.sh engine/build/comm/ring_test` checks the links and the
 collectives (52 s; each rank prints `passed`).
 
