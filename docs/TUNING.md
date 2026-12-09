@@ -36,9 +36,102 @@
 | **Wide Batch OEA** | `DSGB10_OEA` / `MOE_PRUNE_WIDE` | `1,24,9` / `0.0,2,1` | unset | Compact `k0=1` core with `top-24` pool and guaranteed `min-2` experts/tok |
 | **Drafter Weights** | `--draft-weights` | optional | optional | 100% lossless external self-distilled `.mtp.dsw` (`DRAFT_WEIGHTS_TEMPLATE`) |
 
+## Long-Context Agents (10 Slots of 800K)
+
+For a few agents with long prompts, in `.env`:
+
+```bash
+MAX_CTX=819200
+SLOTS=10
+BIG_SLOTS=0              # 0: every slot covers MAX_CTX
+WIDE_ROWS=64             # 10 sessions x (1 token + 5 drafts) = 60 rows at most
+# --slice 0: an 11th request queues; without it, requests take turns. --session-gib: the session store's cap (default 12)
+PICO_EXTRA="--slice 0 --session-gib 8"
+```
+
+**Symptom it addresses.** Streams stop and start while decoding. In `rank.0.log`, requests end with many `slices`, a long
+`paused` time and few `tokens in batches`.
+
+**Cause.** With `BIG_SLOTS=1`, one slot holds 1M positions and the others `MAX_CTX / 16` = 64K.
+
+- The engine reserves `prompt + max_new_tokens` (`need_of` in `engine/server/serve.cpp`), and `dsfront` defaults
+  `max_tokens` to 32,768. At that default, every prompt over 32,768 tokens needs the big slot.
+- While requests wait for a slot, those running get turns of `--slice` tokens (64), then pause.
+
+**Baseline** (2026-12-08, 496 requests, `MAX_CTX=1048576 SLOTS=96 BIG_SLOTS=1`, about 5 requests running when sampled):
+
+| Prompt tokens | Requests | Mean time paused |
+|---|---:|---:|
+| up to 32,768 | 33 | 0.4 s |
+| 32,769 to 65,536 | 54 | 19.7 s |
+| over 65,536 | 409 | 11.0 s |
+
+Requests of 50 tokens or more that paused for over 1 s had a median of 38 tok/s including the pauses; the others, 110 tok/s.
+
+**First step: 16 slots of 512K** (`MAX_CTX=524288 SLOTS=16 BIG_SLOTS=0 WIDE_ROWS=128`, `--slice 0`).
+
+*Synthetic* (2026-12-08, just after the restart: 5 requests at once, cold prompts of about 42K tokens, 910 to 1,172
+tokens out, default `max_tokens`). All 5 decoded in one batch at 37 to 40 tok/s each, about 180 tok/s together. Once the last
+prefill was done, the longest gap in any stream was 96 ms. Before that, the 5 prefills ran one after another (2.7 to 2.8 s each),
+and the first stream waited 11.2 s for the other four. The session store grew from 4.58 to 12.00 GiB per rank; available
+host memory on rank 0 at ready went from 14.57 to 8.08 GiB.
+
+*Real traffic* (3,636 requests, 2026-12-08 12:11 to 2026-12-09 01:04):
+
+| Prompt tokens | Requests | Mean time paused | Longest |
+|---|---:|---:|---:|
+| up to 32,768 | 895 | 0.8 s | 13.6 s |
+| 32,769 to 65,536 | 202 | 0.7 s | 11.8 s |
+| over 65,536 | 2,539 | 0.7 s | 42.4 s |
+
+The median was 62 tok/s including the pauses (requests of 50 tokens or more). Three things led to 10 slots of 800K:
+
+- **512K was too short.** 67 prompts were within 32,768 tokens of the limit, and two conversations stopped at 523,144 and 524,062.
+- **16 slots were more than needed.** Of about 13,400 s of batched decoding, 17 s had more than 8 streams (9 at most).
+- **Memory was tight.** Rank 0 had 5.2 GiB available and its swap grew from 0.6 to 2.1 GiB, hence `--session-gib 8`.
+
+**Now: 10 slots of 800K** (2026-12-09, synthetic, just after the restart; cold prompts, default `max_tokens`):
+
+| Test | Result |
+|---|---|
+| 5 prompts of 42K at once | one batch, 38 to 41 tok/s each; longest gap after the last prefill 93 ms |
+| 11 prompts of 42K at once | 10 in one batch, 26 to 30 tok/s each, about 270 tok/s together; the 11th queued (first token at 57 s) |
+| 1 prompt of 601,904 | prefill 39.2 s (15,372 tok/s), then 84 tok/s |
+
+With 10 at once, the first stream waited 24 s for the other nine prefills. At ready, rank 0 had 12.25 GiB of host memory available
+(8.08 with 16 slots and a 12 GiB store), and its swap did not grow in the tests. Not measured yet: real agent traffic.
+
+| | `96 / 1` at 1M | `16 / 0` at 512K | `10 / 0` at 800K |
+|---|---:|---:|---:|
+| Prompts over 32K decoding together (default `max_tokens`) | 1 | 16 | 10 |
+| Slot state per rank (calculated) | 6.6 GiB | 7.0 GiB | 6.8 GiB |
+| Session store per rank | 4.58 GiB | 12.00 GiB | 8 GiB at most |
+| Largest context | 1,048,576 | 524,288 | 819,200 |
+
+A slot takes about 890 bytes per position per rank: 0.68 GiB at 800K, 0.87 GiB at 1M. Other sizes: `SLOTS=12 WIDE_ROWS=80` at
+800K (8.2 GiB), or `MAX_CTX=1048576 SLOTS=8 WIDE_ROWS=64` (7.0 GiB). Neither has been run.
+
+**Costs and limits**
+
+- Prompts of 819,200 tokens or more are refused.
+- A changed `MAX_CTX` invalidates the kept sessions, so each conversation's first turn after the restart is a cold prefill.
+- A prefill still runs whole while the other streams wait. The longest took 20 s in the baseline
+  and 32 s with 16 slots; an uncached prompt near 800K would take nearly a minute.
+
+**Check after a restart**
+
+```bash
+grep -E 'session store:|ready after' ~/dsgb10/service/logs/rank.0.log
+grep -E 'slices, paused' ~/dsgb10/service/logs/rank.0.log | tail
+```
+
+`slices` does not drop to 1, because each new request still pauses the others for its prefill. `paused` should fall to about
+the length of those prefills, and most tokens should be `in batches` when several requests run.
+
 ## One-Off Experiments
 
-Use `PICO_EXTRA` without editing scripts:
+Use `PICO_EXTRA` without editing scripts. `start.sh` sources `.env` after the shell's variables, so a variable that `.env`
+sets (`PICO_EXTRA=""` included) wins over the command line: change it in `.env`, or remove it there first.
 
 ```bash
 PICO_EXTRA="--setenv DSGB10_PF_PROF=1" ./start.sh
