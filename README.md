@@ -259,6 +259,7 @@ Measured with `inspect_ai 0.3.294` + `inspect_evals 0.30.0` at `C=32` concurrent
 
 ## Troubleshooting
 
+- **Streams stop and start with several long prompts:** Prompts over ~32K tokens share the `BIG_SLOTS` (1 by default) and take turns of 64 tokens. Use the 10× 800K profile in [docs/TUNING.md](docs/TUNING.md#long-context-agents-10-slots-of-800k).
 - **Rank 0 has less free RAM than ranks 1–3 (smaller session store):** Commit `262fccd` automatically evicts Linux page cache from `~/dsgb10` (`engram-src`), `~/.cache/huggingface`, and `ckpt-ablit` at startup. If you store large extra training dumps on rank 0, remove them or `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches` before `./start.sh` so all 4 ranks allocate the full `12.00 GiB` RAM session store.
 - **Hairpin `status` shows 0 hardware packets or `ring_test` fails:** Verify `sudo bash setup-nic-hairpin.sh status` shows `in_hw`, `skip_sw`, `hairpin_queue_size=8192`, and `cx7_tx_tag` running on **all 4 Sparks**, and test with Pico stopped:
   ```bash
