@@ -58,13 +58,31 @@ name and the bundle's tokenizer. Point `vision_encoder.py --model` at the
 bundle on rank 0, or mount that directory read-only at `/model` for the sidecar.
 The stock top-level download script still targets 1017.
 
+## In this fork
+
+`./prepare-weights.sh` with `MODEL_RELEASE=1214` in `.env` (the default) does all of the above from
+rank 0, and needs no node with room for the whole checkpoint: `tools/stage_ckpt.py` keeps in full
+only the shards a step reads and makes sparse stand-ins of the rest (the converter never reads the
+two Engram-table shards, 189 GiB; `engram_pack` reads nothing else). It verifies the downloaded
+shards by SHA-256, runs `dsw_verify` on each rank file, compares digests after each transfer, clears
+the kept sessions, writes a `RELEASE` file beside each node's weights and tables, and leaves the
+bundle as `ckpt-official`, where `start.sh` and `vision-enc.sh` look. `start.sh` refuses files whose
+`RELEASE` is not the release `.env` names. The packer also takes a Hugging Face cache snapshot,
+whose files are links into `../../blobs`.
+
+`python3 tools/stage_ckpt.py prepare deepseek-ai/DeepSeek-V4.1-Flash-1214 <revision> DIR --stage vision`
+fetches just the vision tensors (0.8 GiB by range, and one 148 MB shard to download in full), enough
+for `pack_vision.py` with the files of `AUX`.
+
 ## Scope
 
-The existing frontend's `--encoding 1017` is a compatibility mode.
-The [1214 reference encoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/encoding/encoding.py)
-distinguishes template control tokens from matching literal strings in user
-text and tool results. The packer does not change frontend tokenization.
-Do not assume token parity on transcripts containing those strings.
+`dsfront --encoding 1214` follows the
+[1214 reference encoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/encoding/encoding.py):
+template control tokens are distinguished from matching literal strings in user text and tool
+results, and its output matches `tokenize_prompt` token for token over the generated suite
+(docs/engine.md, "The front-end against its references"). `--encoding 1017` on 1214's weights is a
+compatibility mode without that distinction. The confidence gates (`cfmlp_*.bin`) were calibrated on
+1017; nothing here recalibrates them for 1214.
 
 Run the CPU-only tests from this directory with
 `python3 -m unittest -v test_pack_vision`.
