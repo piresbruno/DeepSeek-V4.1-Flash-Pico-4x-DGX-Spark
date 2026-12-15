@@ -17,7 +17,8 @@ fn usage() -> ! {
       --effort N                reasoning effort budget when a request names none: 75
       --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
                                 or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+                                kept across a turn's tool calls) or 1214 (DeepSeek-V4.1-Flash-1214's:
+                                1017's, and a control token's spelling in a message is plain text)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -57,7 +58,7 @@ fn usage() -> ! {
       --prefill-tps N           simulated prefill tokens/s: 20000
       --max-context N           1048576
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
-  dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
+  dsfront enccheck <cases.jsonl> [--encoding E] [--tokenizer F]  compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
   dsfront tokenize <file>                             print ids of a file's text
   dsfront tokbench <file>                             tokenisation throughput
   every command that tokenises takes --tokenizer PATH ({DEFAULT_TOKENIZER})"
@@ -341,6 +342,9 @@ fn load_tokenizer(args: &[String]) -> Tokenizer {
         std::process::exit(1)
     });
     eprintln!("tokenizer loaded in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    // 1214's prompts mark their control tokens; nothing else in the text is one
+    let mut tok = tok;
+    tok.set_marked(encoding_opt(args).marked());
     tok
 }
 
@@ -409,7 +413,9 @@ fn enccheck(args: &[String]) {
         std::process::exit(1)
     });
     let enc = encoding_opt(args);
-    let (mut n_enc, mut n_parse, mut n_stream, mut bad) = (0usize, 0usize, 0usize, 0usize);
+    // with --tokenizer, a case's "ids" (the reference's tokenize_prompt) are compared too
+    let tok = opt(args, "--tokenizer").map(|_| load_tokenizer(args));
+    let (mut n_enc, mut n_parse, mut n_stream, mut bad, mut n_ids) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut report = |name: &str, what: String| {
         bad += 1;
@@ -443,6 +449,15 @@ fn enccheck(args: &[String]) {
                             report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(&p)));
                         } else if Value::Array(imgs) != c["images"] {
                             report(&name, "image records differ".into());
+                        } else if let (Some(tok), Some(want)) = (&tok, c.get("ids").and_then(Value::as_array)) {
+                            n_ids += 1;
+                            let want: Vec<u32> = want.iter().map(|v| v.as_u64().unwrap() as u32).collect();
+                            let got = tok.encode(&p);
+                            if got != want || tok.encode_parallel(&p, 4) != want {
+                                let k = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
+                                let at = |v: &[u32]| tok.decode(&v[k.saturating_sub(3)..(k + 5).min(v.len())]);
+                                report(&name, format!("ids differ at {k}:\n  want {:?}\n  got  {:?}", at(&want), at(&got)));
+                            }
                         }
                     }
                     (Err(e), Some(Value::String(_))) => report(&name, format!("port raised {e:?}, encoding.py did not")),
@@ -518,7 +533,7 @@ fn enccheck(args: &[String]) {
         }
     }
     println!(
-        "{n_enc} encode cases, {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
+        "{n_enc} encode cases ({n_ids} with token ids), {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
         t0.elapsed().as_secs_f64()
     );
     if bad > 0 {
