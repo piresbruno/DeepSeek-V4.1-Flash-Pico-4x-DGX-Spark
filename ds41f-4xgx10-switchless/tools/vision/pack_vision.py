@@ -19,8 +19,10 @@ AUX = ("inference/config.json", "inference/image_processor.py", "inference/visio
 
 
 def local(root, name):
-    path = (root / name).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
+    # The name must stay inside the checkpoint. The file may be a link out of it: the files of a
+    # Hugging Face cache snapshot are links into ../../blobs.
+    path = root / name
+    if Path(name).is_absolute() or ".." in Path(name).parts or not path.is_file():
         raise ValueError(f"Missing or nonlocal checkpoint file: {name}")
     return path
 

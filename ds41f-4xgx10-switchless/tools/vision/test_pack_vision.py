@@ -50,6 +50,21 @@ class VisionPackTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             pack(self.root, self.out)
 
+    def test_cache_snapshot(self):
+        # a Hugging Face cache snapshot: every file a relative link into a blobs directory beside it
+        blobs = self.root.parent / (self.root.name + "-blobs")
+        blobs.mkdir()
+        self.addCleanup(lambda: [p.unlink() for p in blobs.iterdir()] and None or blobs.rmdir())
+        for i, path in enumerate(p for p in sorted(self.root.rglob("*")) if p.is_file()):
+            blob = blobs / str(i)
+            path.rename(blob)
+            path.symlink_to(Path("../" * len(path.relative_to(self.root).parts)) / blobs.name / blob.name)
+        pack(self.root, self.out)
+        with (self.out / SHARD).open("rb") as f:
+            header, _ = read_header(f)
+        self.assertEqual(set(header), set(self.tensors))
+        self.assertFalse((self.out / SHARD).is_symlink())
+
     def test_truncated(self):
         p = self.root / "model-1.safetensors"
         p.write_bytes(p.read_bytes()[:-1])
