@@ -62,6 +62,12 @@ for d in weights engram; do
     exit 1
   fi
 done
+held="$(cat "$DATA_DIR/ckpt-official/RELEASE" 2>/dev/null || true)"   # the tokenizer and the vision tensors
+if [ "$held" != "$MODEL_REPO@$MODEL_REVISION" ]; then
+  echo "ERROR: $DATA_DIR/ckpt-official holds '${held:-an unmarked release}', and .env asks for '$MODEL_REPO@$MODEL_REVISION'."
+  echo "       Run ./prepare-weights.sh."
+  exit 1
+fi
 test -s "$API_KEY_FILE" || { echo "ERROR: Missing API key at $API_KEY_FILE"; exit 1; }
 
 # Common lossless core flags

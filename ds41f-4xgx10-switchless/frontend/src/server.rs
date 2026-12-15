@@ -1012,7 +1012,9 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let d = cfg.encoding.special(crate::encoding::DSML);
     let tool_prefill = if mode == ThinkingMode::Chat && !tools.is_empty() {
         if let Some(name) = forced_name {
-            prompt.push_str(&format!("\n\n<{d} calls>\n<{d} invoke name=\"{name}\">\n"));
+            // the name is the request's text: it cannot carry a mark of its own into the prompt
+            let name_text = cfg.encoding.plain(&name);
+            prompt.push_str(&format!("\n\n<{d} calls>\n<{d} invoke name=\"{name_text}\">\n"));
             ToolPrefill::Invoke(name)
         } else if force_required {
             prompt.push_str(&format!("\n\n<{d} calls>\n"));

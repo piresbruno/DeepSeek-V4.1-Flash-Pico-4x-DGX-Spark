@@ -17,11 +17,14 @@
 #             tables (47 GiB) are packed, sent and deleted here likewise.
 # Peak use on rank 0 is about 430 GiB. The checkpoint is deleted at the end unless --keep-checkpoint.
 #
-# MODEL_CKPT_DIR (in .env or the environment) names a complete copy of the checkpoint that is already
-# somewhere this node can read, a NAS mount for one. It is read in place and never written or
-# deleted: no download and no staging, and rank 0 needs only the room for what it keeps (125 GiB).
-# Its index and shard sizes are checked against the repository; MODEL_CKPT_VERIFY=1 hashes every
-# shard as well (a full read of the 475 GiB).
+# MODEL_CKPT_DIR (in .env or the environment) names a complete copy of the checkpoint's shards that
+# is already somewhere this node can read, a NAS mount for one. They are read in place and never
+# written or deleted: no shard is downloaded or staged, and rank 0 needs only the room for what it
+# keeps (125 GiB). Only the shards are taken from there: the index, configs, tokenizer and reference
+# code always come from the repository at the pinned revision. Every shard is hashed against the
+# repository first (a full read of the 475 GiB). MODEL_CKPT_VERIFY=0 checks sizes only, which
+# cannot tell one release's shards from another's (they have the same sizes): use it only for a
+# copy something else has already verified.
 #
 # Every node's weights/ and engram/ carry a RELEASE file naming the repository and revision they
 # hold; files of another release are replaced, and the kept sessions (spill/) cleared with them.
@@ -74,16 +77,16 @@ fi
 
 CKPT="$DATA_DIR/ckpt-src-$MODEL_RELEASE"      # the staged checkpoint, deleted at the end
 LOCAL_CKPT=0
-if [ -n "${MODEL_CKPT_DIR:-}" ]; then         # a complete copy elsewhere, read in place
-  [ -f "$MODEL_CKPT_DIR/model.safetensors.index.json" ] \
-    || { echo "ERROR: MODEL_CKPT_DIR=$MODEL_CKPT_DIR has no model.safetensors.index.json"; exit 1; }
-  CKPT="$(cd "$MODEL_CKPT_DIR" && pwd)"
+SHARDS_DIR=""
+if [ -n "${MODEL_CKPT_DIR:-}" ]; then         # a complete copy's shards elsewhere, linked into $CKPT
+  [ -d "$MODEL_CKPT_DIR" ] || { echo "ERROR: MODEL_CKPT_DIR=$MODEL_CKPT_DIR is not a directory"; exit 1; }
+  SHARDS_DIR="$(cd "$MODEL_CKPT_DIR" && pwd)"
   LOCAL_CKPT=1
 fi
+BUNDLE_STAMP="$MODEL_REPO@$MODEL_REVISION"    # the bundle holds no weights the variant changes
 BUNDLE="$DATA_DIR/ckpt-$MODEL_RELEASE"        # what rank 0 keeps: the vision tensors, tokenizer, configs
 mkdir -p "$DATA_DIR/weights" "$DATA_DIR/engram-src" "$DATA_DIR/engram" \
-         "$DATA_DIR/spill" "$DATA_DIR/logs" "$DATA_DIR/service" "$DATA_DIR/bin"
-[ "$LOCAL_CKPT" -eq 1 ] || mkdir -p "$CKPT"
+         "$DATA_DIR/spill" "$DATA_DIR/logs" "$DATA_DIR/service" "$DATA_DIR/bin" "$CKPT"
 
 # --- where each rank's files go -------------------------------------------------------------------
 SSH=(ssh -n -o BatchMode=yes -o ConnectTimeout=10)
@@ -170,15 +173,21 @@ if [ "$SKIP_DISTRIBUTE" -eq 0 ]; then
 fi
 
 echo "=== [1/5] $MODEL_STAMP: configs, tokenizer and reference code ==="
+"$HF_BIN" download "$MODEL_REPO" --revision "$MODEL_REVISION" --exclude "*.safetensors" --local-dir "$CKPT"
 if [ "$LOCAL_CKPT" -eq 1 ]; then
-  echo "Reading the checkpoint in place: $CKPT"
-  if [ "${MODEL_CKPT_VERIFY:-0}" = "1" ]; then
-    python3 "$STAGE" verify "$MODEL_REPO" "$MODEL_REVISION" "$CKPT"
-  else
-    python3 "$STAGE" verify "$MODEL_REPO" "$MODEL_REVISION" "$CKPT" --sizes
+  echo "Reading the shards in place: $SHARDS_DIR"
+  # the copy's own index, if it has one, must be this revision's
+  if [ -f "$SHARDS_DIR/model.safetensors.index.json" ] \
+     && ! cmp -s "$SHARDS_DIR/model.safetensors.index.json" "$CKPT/model.safetensors.index.json"; then
+    echo "ERROR: $SHARDS_DIR/model.safetensors.index.json is not $MODEL_REPO@$MODEL_REVISION's"; exit 1
   fi
-else
-  "$HF_BIN" download "$MODEL_REPO" --revision "$MODEL_REVISION" --exclude "*.safetensors" --local-dir "$CKPT"
+  python3 "$STAGE" link "$MODEL_REPO" "$MODEL_REVISION" "$CKPT" --shards "$SHARDS_DIR"
+  if [ "${MODEL_CKPT_VERIFY:-1}" = "0" ]; then
+    echo "WARNING: MODEL_CKPT_VERIFY=0: shard sizes only, their contents are not checked against the repository"
+    python3 "$STAGE" verify "$MODEL_REPO" "$MODEL_REVISION" "$CKPT" --sizes
+  else
+    python3 "$STAGE" verify "$MODEL_REPO" "$MODEL_REVISION" "$CKPT" --complete
+  fi
 fi
 
 # The abliterated variant (1017 only): a view of the checkpoint whose index sends wo_b L10-35 to the overlay.
@@ -217,7 +226,8 @@ PY
 echo "=== [2/5] Weights stage: 46 shards, per-rank .dsw files (~72 GiB each), the vision bundle ==="
 todo=""
 for r in $RANKS; do stamp_is "$r" weights || todo="$todo $r"; done
-if [ -n "$todo" ] || [ ! -f "$BUNDLE/model.safetensors.index.json" ]; then
+bundle_ok() { [ "$(cat "$BUNDLE/RELEASE" 2>/dev/null || true)" = "$BUNDLE_STAMP" ]; }
+if [ -n "$todo" ] || ! bundle_ok; then
   if [ "$LOCAL_CKPT" -eq 1 ]; then
     need_free 80                                        # one rank file here at a time
   else
@@ -226,9 +236,10 @@ if [ -n "$todo" ] || [ ! -f "$BUNDLE/model.safetensors.index.json" ]; then
   fi
   fetch_stage weights
   [ "$MODEL_VARIANT" = "abliterated" ] && make_ablit_view
-  if [ ! -f "$BUNDLE/model.safetensors.index.json" ]; then
+  if ! bundle_ok; then                          # none yet, or another revision's
     rm -rf "$BUNDLE"
     python3 "$SRC/tools/vision/pack_vision.py" "$CKPT" "$BUNDLE"
+    echo "$BUNDLE_STAMP" > "$BUNDLE/RELEASE"
   fi
   for r in $todo; do
     echo "--- rank $r"
@@ -290,8 +301,8 @@ fi
 
 echo "=== [5/5] The staged checkpoint ==="
 if [ "$LOCAL_CKPT" -eq 1 ]; then
-  rm -rf "$DATA_DIR/engram-src"
-  echo "Left $CKPT as it was; $BUNDLE stays for the tokenizer and the vision sidecar"
+  rm -rf "$CKPT" "$DATA_DIR/engram-src"   # $CKPT held links to the shards, not the shards
+  echo "Left $SHARDS_DIR as it was; $BUNDLE stays for the tokenizer and the vision sidecar"
 elif [ "$KEEP_CKPT" -eq 1 ]; then
   echo "Kept $CKPT (the engram stage's view: two table shards in full, stand-ins for the rest)"
 else

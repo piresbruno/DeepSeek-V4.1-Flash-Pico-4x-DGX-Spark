@@ -24,6 +24,7 @@ import json
 import os
 import struct
 import sys
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -37,14 +38,34 @@ STAGES = {
 CHUNK = 8 << 20
 
 
+class _SameHostAuth(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but send the token only to the host it was meant for: a file's bytes come
+    from a storage host by a signed URL, which needs no token and must not be given one."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).hostname != urllib.parse.urlsplit(req.full_url).hostname:
+            for store in (new.headers, new.unredirected_hdrs):
+                for key in [k for k in store if k.lower() == "authorization"]:
+                    del store[key]
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SameHostAuth)
+
+
+def _open(req):
+    if os.environ.get("HF_TOKEN"):
+        req.add_header("Authorization", "Bearer " + os.environ["HF_TOKEN"])
+    return _OPENER.open(req, timeout=120)
+
+
 def request(repo, rev, name, start=None, end=None):
     """An open response for a file of the repository, or for bytes [start, end) of it."""
     req = urllib.request.Request(f"https://huggingface.co/{repo}/resolve/{rev}/{name}")
     if start is not None:
         req.add_header("Range", f"bytes={start}-{end - 1}")
-    if os.environ.get("HF_TOKEN"):
-        req.add_header("Authorization", "Bearer " + os.environ["HF_TOKEN"])
-    return urllib.request.urlopen(req, timeout=120)
+    return _open(req)
 
 
 def fetch(repo, rev, name, start, end):
@@ -155,14 +176,30 @@ def prepare(repo, rev, root, stage):
         print(name)
 
 
-def verify(repo, rev, root, sizes=False):
+def link(root, shards):
+    """Make root (which holds the repository's index) read its shards from a complete copy elsewhere."""
+    if os.path.realpath(root) == os.path.realpath(shards):
+        sys.exit("the shards' directory is the staging directory itself")
+    with open(os.path.join(root, INDEX)) as f:
+        names = sorted(set(json.load(f)["weight_map"].values()))
+    for name in names:
+        if os.path.basename(name) != name or name.startswith("."):
+            sys.exit(f"the index names a shard outside the checkpoint: {name}")
+        path = os.path.join(root, name)
+        for old in (path, path + ".standin"):  # an earlier staged run's file or stand-in
+            if os.path.lexists(old):
+                os.remove(old)
+        forget(root, name)
+        os.symlink(os.path.join(os.path.abspath(shards), name), path)
+    print(f"{len(names)} shards linked from {shards}", file=sys.stderr)
+
+
+def verify(repo, rev, root, sizes=False, complete=False):
     with request(repo, rev, INDEX) as r:
         index = r.read()
     names = sorted(set(json.loads(index)["weight_map"].values()))
     req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}/tree/{rev}?limit=1000")
-    if os.environ.get("HF_TOKEN"):
-        req.add_header("Authorization", "Bearer " + os.environ["HF_TOKEN"])
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with _open(req) as r:
         tree = [e for e in json.load(r) if e.get("lfs")]
     want = {e["path"]: e["lfs"]["oid"] for e in tree}
 
@@ -185,7 +222,9 @@ def verify(repo, rev, root, sizes=False):
     def sha(name):
         path = os.path.join(root, name)
         if os.path.exists(path + ".standin"):
-            return name, None
+            return name, "a stand-in" if complete else None
+        if not os.path.isfile(path):
+            return name, "missing"
         h = hashlib.sha256()
         with open(path, "rb") as f:
             while data := f.read(CHUNK):
@@ -201,21 +240,29 @@ def verify(repo, rev, root, sizes=False):
             if got != want.get(name):
                 bad += 1
                 print(f"MISMATCH {name}: {got}, the repository has {want.get(name)}", file=sys.stderr)
+    if complete and checked != len(names):
+        bad += 1
     print(f"{checked} full shards checked against {repo}@{rev[:8]}: {bad} mismatches", file=sys.stderr)
     return 1 if bad else 0
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["prepare", "verify"])
+    p.add_argument("command", choices=["prepare", "verify", "link"])
     p.add_argument("repo")
     p.add_argument("revision")
     p.add_argument("dir")
     p.add_argument("--stage", choices=sorted(STAGES))
     p.add_argument("--sizes", action="store_true", help="verify: a complete copy, by the index and shard sizes only")
+    p.add_argument("--complete", action="store_true", help="verify: every shard must be here in full (no stand-ins)")
+    p.add_argument("--shards", help="link: the directory holding a complete copy's shards")
     a = p.parse_args()
     if a.command == "verify":
-        sys.exit(verify(a.repo, a.revision, a.dir, a.sizes))
+        sys.exit(verify(a.repo, a.revision, a.dir, a.sizes, a.complete))
+    if a.command == "link":
+        if not a.shards:
+            p.error("link needs --shards")
+        sys.exit(link(a.dir, a.shards))
     if not a.stage:
         p.error("prepare needs --stage")
     prepare(a.repo, a.revision, a.dir, a.stage)
