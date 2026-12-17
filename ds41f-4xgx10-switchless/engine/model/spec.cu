@@ -1670,10 +1670,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     pos_last = std::max(pos_last, b.pos0[k]);
     ++R;
   }
-  for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's (wide64: token too, matches spec_batch_layout)
-    in.tokens[r] = in.tokens[R - 1];
-    in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
-  }
+  ops::pad_step_rows(in, R);
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
   in.rows = R;
   in.nsess = b.n;
@@ -1685,7 +1682,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    engram_rows(R, in.tokens, in.pos, in.slot, seq, ops::spec_body_rows(R));  // Wave 12.1 fix: match captured body engram_seg(B)
+    engram_rows(R, in.tokens, in.pos, in.slot, seq, false);
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
