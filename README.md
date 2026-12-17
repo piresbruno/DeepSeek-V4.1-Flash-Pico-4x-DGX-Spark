@@ -1,6 +1,10 @@
 # DeepSeek-V4.1-Flash-1017 on 4× NVIDIA DGX Spark (Pico v2 `spark-max`)
 
 <p align="center">
+  <img src="assets/deepseek-4x-spark-retina-card.png" alt="DeepSeek-V4.1-Flash-1017 on 4x NVIDIA DGX Spark (Pico v2 spark-max Wave 12 Final) — 90.02/100 OpenLLMs IQ v1, 96.67% AIME, 90.40% GPQA, 99.39% HE, 1,677 tok/s Peak (126 Slots), 1M Context (0.289s Cached, 0 Swap), Bit-Exact CERT=2" width="100%" />
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1017-0f172a?style=flat-square&labelColor=000000" alt="Model">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
   <img src="https://img.shields.io/badge/IQ%20Index%20v1-90.02%2F100%20max%20%7C%2088.11%20low-7c3aed?style=flat-square&labelColor=000000" alt="OpenLLMs IQ">
@@ -11,7 +15,9 @@
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
 
-Complete, reproducible **4× NVIDIA DGX Spark** recipe and standalone **Pico v2 (`spark-max` Wave 12 Final)** fork for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (official or Keys-abliterated `wo_b` L10–35 overlay) over a **switchless 200G ConnectX-7 RoCEv2 ring**:
+Complete, reproducible **4× NVIDIA DGX Spark** recipe and standalone **Pico v2 (`spark-max` Wave 12.1)** fork for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (official or Keys-abliterated `wo_b` L10–35 overlay) over a **switchless 200G ConnectX-7 RoCEv2 ring**:
+
+> **Wave 12.1 Critical Bugfix (2026-12-16):** Fixed a pre-existing wide-bucket Step-0 Engram segment stride bug in `engine/model/spec.cu` (`launch_spec_batch` omitted `pad_to = ops::spec_body_rows(R)` on `engram_rows(...)` and zeroed pad tokens instead of repeating `in.tokens[R - 1]`). At any non-bucket batch size (`c=17..19, 60, 68, 84, 100, 120, 126`), cross-rank `e_off` indexed with unpadded `engram_seg(R)` while the captured wide body all-gathered `engram_seg(B)`, corrupting 75% of Step-0 Engram lookups from ranks 1–3 (`2–10%` greedy tool-call corruption under high concurrency). Passing `ops::spec_body_rows(R)` eliminates `100%` of non-bucket corruption (`0 / 1,200` across `c=60/68/84/120`, `10,000 / 10,000` chaotic client swarm PASS) and improves `c=126` & `c=120` throughput. *(Rebuild `dsgb10_rank` cleanly with stock CUDA 13.0 `nvcc` and `CUBIT_OPT_ENABLE=0`.)*
 
 - **90.02 / 100 (`max`) & 88.11 / 100 (`low`) OpenLLMs Intelligence Index v1 (`1,108` items, Seed `20261202`, `T=1.0, p=1.0`, `0/0/0/0/0` integrity):** First local 4× DGX Spark build to break `90.0` (`+12.77` pts vs Wave 11 `low` `75.34`, `+1.53` pts & **2.05× faster** vs 100% Exact-FP8 W12B `88.49`) — hitting **`96.67%` AIME 2025+2026 (`58/60`)**, **`90.40%` GPQA Diamond**, **`80.00%` APPS-Competition**, **`99.39%` HumanEval-164**, **`98.15%` IFEval (`low`, `97.0%` strict)**, and **`82.42%` BFCL v3 (`low`)** with **`0` DSML leaks, `0` empty replies, `0` truncations, and `0` errors** across `5.03M` tokens!
 - **Float32 Gumbel-Max `+INF` Bug Fix + Bit-Exact `DSGB10_CERT=2` Certified LM-Head (`7630149`, `75f8a37`):** Eliminated the upstream `((float)(0xFFFFFF) + 0.5f) * 2^-24 == 1.0f` `+INF` token corruption bug (`0` CJK leaks at model-card `T=1.0, top_p=1.0`), cut matched-prefix decode KL `-74.7%` (`0.1061 -> 0.02689 nats`, `PPL 1.1162`), and added Cauchy-Schwarz **bit-exact Gumbel-max LM-head pruning (`DSGB10_CERT=2`)** — pruning **96.3%–99.6%** of BF16X LM-head CTAs at `T=1.0, p=1.0` with **`0 / 35,384` rank-row mismatches** (`13.3×` safety margin) and 100% bit-identical CRC32 outputs.
