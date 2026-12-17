@@ -11,9 +11,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/ds41f-4xgx10-switchless"
 
+# An inherited PROFILE (irori's envExports, or `PROFILE=lossless ./start.sh`) wins over .env
+PROFILE_ENV="${PROFILE-}"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 
-PROFILE="${PROFILE:-max-speed}"
+PROFILE="${PROFILE_ENV:-${PROFILE:-max-speed}}"
 # MODEL_RELEASE (1214 or 1017) sets MODEL_NAME's default, the chat encoding and the weights expected
 # shellcheck disable=SC1091
 source "$ROOT/model-release.sh"
