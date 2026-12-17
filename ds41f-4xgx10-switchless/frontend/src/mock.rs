@@ -251,7 +251,7 @@ fn script(prompt: &str) -> Script {
         let (name, args) = rest.split_once(' ').unwrap_or((rest.trim(), "{}"));
         let args: Value = crate::pyjson::loads(args.trim()).unwrap_or(Value::Object(Default::default()));
         text.push_str("Calling the tool.");
-        text.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)]));
+        text.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)], Default::default()));
     } else if last_user.contains("MOCK_LOOP") {
         text.push_str("Let me think about this again. ");
         endless = true;

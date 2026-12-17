@@ -44,7 +44,7 @@ pub struct ServerConfig {
     pub prediction_max: usize,
     /// Reasoning effort budget when the request names none.
     pub default_effort: i64,
-    /// The chat encoding: the weights' own encoding.py (V4.1, or 1017's).
+    /// The chat encoding: the weights' own encoding.py (V4.1, 1017's or 1214's).
     pub encoding: Encoding,
     pub default_thinking: bool,
     pub default_temperature: f32,
@@ -830,7 +830,7 @@ fn append_system_note(messages: &mut Vec<Value>, note: &str) {
 /// The encoded name of a normalized tool payload (matching encoding.rs 1017 `namespace::name` rules).
 fn normalized_tool_name(tool: &Value, enc: Encoding) -> String {
     let bare = tool.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
-    if enc == Encoding::V41_1017 && !bare.contains("::") {
+    if enc.is_1017() && !bare.contains("::") {
         let ns = match tool.get("namespace") {
             Some(Value::String(s)) => Some(s.as_str()),
             Some(Value::Object(o)) => o.get("name").and_then(Value::as_str),
@@ -1009,12 +1009,15 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
     // In Chat mode, prefill the DSML opening for forced tool_choice so compliance is deterministic.
+    let d = cfg.encoding.special(crate::encoding::DSML);
     let tool_prefill = if mode == ThinkingMode::Chat && !tools.is_empty() {
         if let Some(name) = forced_name {
-            prompt.push_str(&format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"));
+            // the name is the request's text: it cannot carry a mark of its own into the prompt
+            let name_text = cfg.encoding.plain(&name);
+            prompt.push_str(&format!("\n\n<{d} calls>\n<{d} invoke name=\"{name_text}\">\n"));
             ToolPrefill::Invoke(name)
         } else if force_required {
-            prompt.push_str("\n\n<｜DSML｜ calls>\n");
+            prompt.push_str(&format!("\n\n<{d} calls>\n"));
             ToolPrefill::Calls
         } else {
             ToolPrefill::None

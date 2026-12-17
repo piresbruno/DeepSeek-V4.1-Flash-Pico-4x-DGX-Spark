@@ -2321,11 +2321,31 @@ agent's log.
     each change above to its usual suite.
   - **V4.1**: still 0 mismatches, both on the suite above and on a fresh one from `ENC=ref/encoding`.
   - **Not checked**: the SGLang path, since the kit has no 1017 encoding.
+- **DeepSeek-V4.1-Flash-1214's encoding** (2026-12-14), `dsfront serve --encoding 1214`. The checkpoint
+  (`deepseek-ai/DeepSeek-V4.1-Flash-1214` @ 8108c1f4) keeps 1017's config, tokenizer and tensor names.
+  Its encoding.py, in ref/encoding-1214, writes the same prompt text as 1017's and adds
+  `tokenize_prompt`: a control token is one only where the template placed it, so `<｜User｜>` or
+  `</think>` typed by a user or returned by a tool is ordinary text. The eight grounding markers
+  (ref, box, point, polygon and their closers) are control tokens in what the assistant wrote too:
+  content, reasoning and tool-call parameters. Assistant content that is not a string now raises.
+  The port keeps the prompt a string. encoding.rs writes U+FDD0 (`tokenizer::MARK`, a noncharacter)
+  before each control token the template places, and the tokenizer in marked mode
+  (`Tokenizer::set_marked`) takes an added token only after a mark; a U+FDD0 in a request becomes
+  U+FFFD. Equal prompt text therefore still means equal ids, which the session table's prefix reuse
+  rests on, and the table writes the model's own control tokens marked (`Tokenizer::text_bytes`),
+  as the next request's prompt will. The forced tool-call prefill marks its DSML tokens. The mock
+  engine does not know marks.
+  - **1214**: 0 mismatches on 6,305 encode cases (697 raise), text and, for the 5,608 that encode,
+    token ids against `tokenize_prompt` with the `tokenizers` package (`TOKENIZER=`, `--tokenizer`).
+    The suite adds control-token spellings to its texts. 4 of 4,009 parse cases differ in the
+    streaming parser only, on malformed tool calls; main has the same kind on 1017's (2) and V4.1's (8).
+  - **1017, V4.1**: unchanged from main on fresh suites.
 
 ```
 dsfront tokcheck ~/dsgb10-data/frontend/tok_corpus.jsonl  # also tok_fuzz and tok_sweep: tools/gen_tokenizer_cases.py
 dsfront enccheck ~/dsgb10-data/frontend/enc_cases.jsonl   # tools/gen_encoding_cases.py
 dsfront enccheck ~/dsgb10-data/enc1017/1017/enc_cases.jsonl --encoding 1017   # ENC=ref/encoding-1017
+dsfront enccheck enc_cases.jsonl --encoding 1214 --tokenizer tokenizer.json   # ENC=ref/encoding-1214 TOKENIZER=tokenizer.json
 dsfront tokbench FILE                                     # tok/s at 1, 4 and 16 threads
 frontend/tools/fe_bench.py http://127.0.0.1:PORT KEYFILE  # against the mock engine, as above
 ```

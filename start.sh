@@ -14,8 +14,9 @@ SRC="$ROOT/ds41f-4xgx10-switchless"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 
 PROFILE="${PROFILE:-max-speed}"
-MODEL_VARIANT="${MODEL_VARIANT:-official}"
-MODEL_NAME="${MODEL_NAME:-DeepSeek-V4.1-Flash-1017}"
+# MODEL_RELEASE (1214 or 1017) sets MODEL_NAME's default, the chat encoding and the weights expected
+# shellcheck disable=SC1091
+source "$ROOT/model-release.sh"
 LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1 0.0.0.0}"
 LISTEN_PORT="${LISTEN_PORT:-8888}"
 API_KEY_FILE="${API_KEY_FILE:-$HOME/api-key}"
@@ -52,6 +53,21 @@ test -x "$SRC/frontend/target/release/dsfront" || { echo "ERROR: Missing dsfront
 test -f "$DATA_DIR/weights/rank0.dsw" || { echo "ERROR: Missing rank0.dsw (run ./prepare-weights.sh)"; exit 1; }
 test -f "$DATA_DIR/engram/engram_hashmap.bin" || { echo "ERROR: Missing engram_hashmap.bin (run ./prepare-weights.sh)"; exit 1; }
 test -f "$TOKENIZER" || { echo "ERROR: Missing tokenizer at $TOKENIZER"; exit 1; }
+# 1017's and 1214's files have the same names and sizes: go by what prepare-weights.sh wrote beside them
+for d in weights engram; do
+  held="$(cat "$DATA_DIR/$d/RELEASE" 2>/dev/null || true)"
+  if [ "$held" != "$MODEL_STAMP" ]; then
+    echo "ERROR: $DATA_DIR/$d holds '${held:-an unmarked release}', and .env asks for '$MODEL_STAMP'."
+    echo "       Run ./prepare-weights.sh, or set MODEL_RELEASE to what is there (to mark files you know: echo '<stamp>' > $DATA_DIR/$d/RELEASE on each node)."
+    exit 1
+  fi
+done
+held="$(cat "$DATA_DIR/ckpt-official/RELEASE" 2>/dev/null || true)"   # the tokenizer and the vision tensors
+if [ "$held" != "$MODEL_REPO@$MODEL_REVISION" ]; then
+  echo "ERROR: $DATA_DIR/ckpt-official holds '${held:-an unmarked release}', and .env asks for '$MODEL_REPO@$MODEL_REVISION'."
+  echo "       Run ./prepare-weights.sh."
+  exit 1
+fi
 test -s "$API_KEY_FILE" || { echo "ERROR: Missing API key at $API_KEY_FILE"; exit 1; }
 
 # Common lossless core flags
@@ -175,9 +191,9 @@ export DSGB10_ADDR="$LISTEN_ADDR"
 export DSGB10_PORT="$LISTEN_PORT"
 export DSGB10_KEY_FILE="$API_KEY_FILE"
 export DSGB10_ENGINE_ARGS="${ARGS[*]} ${PICO_EXTRA:-}"
-export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding 1017 --prediction --max-image-rows-in-flight 40000 --top-p 1.0 --thinking-reserve 8192 --thinking-reserve-min 2048 $FRONT_LOOP_ARGS ${PICO_FRONT_EXTRA:-}"
+export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $MODEL_ENCODING --prediction --max-image-rows-in-flight 40000 --top-p 1.0 --thinking-reserve 8192 --thinking-reserve-min 2048 $FRONT_LOOP_ARGS ${PICO_FRONT_EXTRA:-}"
 [ "$ENABLE_VISION" = "1" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --vision-addr 127.0.0.1:$VISION_PORT"
 
-echo "Starting Pico v2 (spark-max) | profile=$PROFILE | hairpin=$USE_HAIRPIN | port=$LISTEN_PORT"
+echo "Starting Pico v2 (spark-max) | model=$MODEL_NAME (encoding $MODEL_ENCODING) | profile=$PROFILE | hairpin=$USE_HAIRPIN | port=$LISTEN_PORT"
 cd "$SRC"
 exec engine/server/service.sh start

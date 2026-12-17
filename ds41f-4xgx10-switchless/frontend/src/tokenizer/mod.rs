@@ -203,6 +203,11 @@ impl Trie {
     }
 }
 
+/// Marks a control token in a prompt for a tokenizer in marked mode (`set_marked`): U+FDD0, a
+/// noncharacter, which Unicode keeps for a program's internal use. The 1214 encoding puts it before
+/// each token its template places, and removes it from the text of a request.
+pub const MARK: &str = "\u{FDD0}";
+
 pub struct Tokenizer {
     /// merges[(left, right)] = (rank, merged id)
     merges: FxHashMap<u64, (u32, u32)>,
@@ -212,6 +217,10 @@ pub struct Tokenizer {
     id_bytes: Vec<Box<[u8]>>,
     added_raw: Trie,
     added_norm: Trie,
+    /// every added token, for marked mode
+    added_all: Trie,
+    added: Vec<bool>,
+    marked: bool,
     special: Vec<bool>,
     token_ids: HashMap<String, u32>,
 }
@@ -271,7 +280,11 @@ impl Tokenizer {
         let mut special = vec![false; max_id + 1];
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
+        let mut added_all = Trie::new();
+        let mut added = vec![false; max_id + 1];
         for t in &j.added_tokens {
+            added[t.id as usize] = true;
+            added_all.insert(t.content.as_bytes(), t.id);
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
             token_ids.insert(t.content.clone(), t.id);
@@ -296,7 +309,64 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, added_all, added, marked: false, special, token_ids })
+    }
+
+    /// Marked mode (DeepSeek-V4.1-Flash-1214's `tokenize_prompt`): an added token is one only right
+    /// after a `MARK`, which is not encoded itself; everywhere else its spelling is ordinary text. So
+    /// the control tokens are the ones the chat template placed, never ones a user or a tool wrote.
+    /// A `MARK` that no added token follows stays in the text.
+    pub fn set_marked(&mut self, on: bool) {
+        self.marked = on;
+    }
+
+    pub fn marked(&self) -> bool {
+        self.marked
+    }
+
+    /// The added token a `MARK` at byte `pos` announces: (its end, its id).
+    fn marked_at(&self, b: &[u8], pos: usize) -> Option<(usize, u32)> {
+        if !b[pos..].starts_with(MARK.as_bytes()) {
+            return None;
+        }
+        self.added_all.longest_at(b, pos + MARK.len())
+    }
+
+    /// The marked control tokens of `text`, in order: (the mark's position, the token's end, its id).
+    fn marked_tokens(&self, text: &str) -> Vec<(usize, usize, u32)> {
+        let b = text.as_bytes();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while let Some(p) = text[i..].find(MARK) {
+            let pos = i + p;
+            match self.marked_at(b, pos) {
+                Some((end, id)) => {
+                    found.push((pos, end, id));
+                    i = end;
+                }
+                None => i = pos + MARK.len(),
+            }
+        }
+        found
+    }
+
+    /// Bytes an id takes in a prompt's text: its own, and in marked mode an added token's `MARK`.
+    pub fn text_len(&self, id: u32) -> usize {
+        let mark = self.marked && self.added.get(id as usize).copied().unwrap_or(false);
+        self.token_bytes(id).len() + if mark { MARK.len() } else { 0 }
+    }
+
+    /// The prompt text that encodes back to `ids`: `decode_bytes`, with each added token marked in
+    /// marked mode. For a session's record of what the model wrote, never for a client.
+    pub fn text_bytes(&self, ids: &[u32]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for &id in ids {
+            if self.text_len(id) != self.token_bytes(id).len() {
+                v.extend_from_slice(MARK.as_bytes());
+            }
+            v.extend_from_slice(self.token_bytes(id));
+        }
+        v
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -325,6 +395,16 @@ impl Tokenizer {
 
     /// Encode with a caller-owned cache, appending to `out`.
     pub fn encode_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        if self.marked {
+            let mut last = 0;
+            for (pos, end, id) in self.marked_tokens(text) {
+                pretokenize(&text[last..pos], &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+                out.push(id);
+                last = end;
+            }
+            pretokenize(&text[last..], &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+            return;
+        }
         // Two passes over added tokens, then pre-tokenise and BPE what is left.
         let out_cell = std::cell::RefCell::new(out);
         let mut plain = |seg: &str| {
@@ -390,6 +470,9 @@ impl Tokenizer {
         // cut would cross it.
         let b = text.as_bytes();
         let lo = cut.saturating_sub(64);
+        if self.marked {
+            return !(lo..cut).any(|start| self.marked_at(b, start).map_or(false, |(end, _)| end > cut));
+        }
         for start in lo..cut {
             for trie in [&self.added_raw, &self.added_norm] {
                 if trie.first[b[start] as usize] {
@@ -513,6 +596,9 @@ impl Tokenizer {
     /// Byte spans of the added tokens that encoding finds in `text`, in order. Tokenisation restarts
     /// at each edge of one, so a text can be cut there and its parts encoded separately.
     pub fn added_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        if self.marked {
+            return self.marked_tokens(text).into_iter().map(|(pos, end, _)| (pos, end)).collect();
+        }
         let b = text.as_bytes();
         let spans = std::cell::RefCell::new(Vec::new());
         let mut gap = |a: usize, e: usize| self.added_norm.split_pos(b, a, e, &mut |_, _| {}, &mut |x, y| spans.borrow_mut().push((x, y)));
