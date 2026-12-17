@@ -13,8 +13,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <vector>
 
+#include "model/config.h"
 #include "model/ops.h"
 #include "model/spec_batch.h"
 
@@ -139,12 +141,12 @@ void test_gumbel_finiteness_and_parity() {
         check(std::fabs(hg[i] - gumbel_noise(hs[i])) <= 1e-5f, "GPU == CPU gumbel_noise within 1e-5");
       }
       cudaFree(d_h); cudaFree(d_bu); cudaFree(d_bg); cudaFree(d_g); cudaFree(d_u);
-      std::printf("PASS [1/3]: Gumbel(0,1) finiteness + CPU/GPU/dspark parity (2^20 hashes, mean=%.4f, var=%.4f)\n",
+      std::printf("PASS [1/5]: Gumbel(0,1) finiteness + CPU/GPU/dspark parity (2^20 hashes, mean=%.4f, var=%.4f)\n",
                   mean_g, var_g);
       return;
     }
   }
-  std::printf("PASS [1/3]: Gumbel(0,1) finiteness + host/dspark parity (2^20 hashes, mean=%.4f, var=%.4f)\n",
+  std::printf("PASS [1/5]: Gumbel(0,1) finiteness + host/dspark parity (2^20 hashes, mean=%.4f, var=%.4f)\n",
               mean_g, var_g);
 }
 
@@ -236,7 +238,7 @@ void test_cert2_cauchy_schwarz_soundness() {
       check(id_e == id_c, "DSGB10_CERT=2 certified winner == full exact winner (0 mismatches)");
     }
   }
-  std::printf("PASS [2/3]: DSGB10_CERT=2 Cauchy-Schwarz soundness (%d adversarial trials, 0 mismatches, %d empty-rank NaN-free cases, %.1f%% CTAs pruned)\n",
+  std::printf("PASS [2/5]: DSGB10_CERT=2 Cauchy-Schwarz soundness (%d adversarial trials, 0 mismatches, %d empty-rank NaN-free cases, %.1f%% CTAs pruned)\n",
               total_trials, empty_rank_cases, 100.0 * (1.0 - (double)kept_ctas / total_ctas));
 }
 
@@ -263,8 +265,65 @@ void test_wide_buckets_and_scheduling_invariants() {
     check(cur >= 1 && cur <= 5 && cur <= prev, "WideNd schedule monotone non-increasing in [1, def_nd]");
     prev = cur;
   }
-  std::printf("PASS [3/3]: Wide buckets (R=1..%d), gemm_bf16x_head G<=40, adaptive BM, and WideNd invariants\n",
+  std::printf("PASS [3/5]: Wide buckets (R=1..%d), gemm_bf16x_head G<=40, adaptive BM, and WideNd invariants\n",
               model::kMaxRows);
+}
+
+// A batch step's Engram lookups over four ranks, with the functions the engine uses (Model::Impl::engram_rows and
+// engram_submit): each rank packs the records it owns, the all-gather moves the running body's segment from each, and
+// every row must read its own cells back. The body's rows come from a search of the buckets, not from spec_body_rows.
+void test_wide_engram_gather() {
+  constexpr int kRanks = 4, kCols = model::kEngramCols, kW = 2 * kCols;
+  uint32_t rng = 12345;
+  for (int R = 1; R <= model::kMaxRows; ++R)
+    for (const bool exact : {false, true}) {
+      int body = R;
+      if (!exact && R > model::kDecodeRows)
+        for (int i = model::ops::kNumWideBuckets - 1; i >= 0; --i)
+          if (model::ops::wide_bucket_rows(i) >= R) body = model::ops::wide_bucket_rows(i);
+      std::vector<uint32_t> ids((size_t)model::kMaxRows * kW, 0xffffffffu);
+      for (int i = 0; i < R * kW; ++i) ids[i] = (rng = rng * 1664525u + 1013904223u) >> 4;
+      const int rows = model::ops::engram_pad_ids(ids.data(), R, exact);
+      check(rows == body, "Engram rows submitted are the running body's");
+      const size_t seg = (size_t)body * kCols;  // records a rank sends
+      for (int e = 0; e < 2; ++e) {
+        std::vector<uint32_t> gathered(seg * kRanks, 0xfffffffeu), off((size_t)rows * kCols);
+        uint32_t count[kRanks] = {};
+        for (int r = 0; r < rows; ++r)
+          for (int c = 0; c < kCols; ++c) {
+            const uint32_t id = ids[(size_t)r * kW + e * kCols + c];
+            const int o = (int)(id % kRanks);
+            off[(size_t)r * kCols + c] = model::ops::engram_cell_off(o, count[o], rows);
+            gathered[o * seg + count[o]++] = id;
+          }
+        bool ok = true;
+        for (int r = 0; r < body; ++r)
+          for (int c = 0; c < kCols; ++c) {
+            const size_t at = off[(size_t)r * kCols + c];
+            const int src = std::min(r, R - 1);  // a pad row reads row R - 1's cells
+            ok &= at % model::kEngramRow == 0 && at / model::kEngramRow < gathered.size() &&
+                  gathered[at / model::kEngramRow] == ids[(size_t)src * kW + e * kCols + c];
+          }
+        check(ok, "every row reads its own Engram cells from the gathered segments");
+      }
+    }
+  std::printf("PASS [4/5]: Engram gather, bucketed and exact rows (R=1..%d x 4 ranks)\n", model::kMaxRows);
+}
+
+void test_pad_step_rows() {
+  auto d = std::make_unique<model::ops::StepIn>();
+  for (int R = 1; R <= model::kMaxRows; ++R) {
+    for (int r = 0; r < model::kMaxRows; ++r)
+      d->tokens[r] = r < R ? 1000 + r : 0, d->pos[r] = 2000 + r, d->slot[r] = 3000 + r, d->sess[r] = 4000 + r;
+    model::ops::pad_step_rows(*d, R);
+    bool ok = true;
+    for (int r = 0; r < model::kMaxRows; ++r) {
+      const int q = std::min(r, R - 1);
+      ok &= d->tokens[r] == 1000 + q && d->pos[r] == 2000 + q && d->slot[r] == 3000 + q && d->sess[r] == 4000 + q;
+    }
+    check(ok, "pad rows repeat row R - 1: token, position, slot and session");
+  }
+  std::printf("PASS [5/5]: Pad rows repeat the last row (R=1..%d)\n", model::kMaxRows);
 }
 
 }  // namespace
@@ -273,6 +332,8 @@ int main() {
   test_gumbel_finiteness_and_parity();
   test_cert2_cauchy_schwarz_soundness();
   test_wide_buckets_and_scheduling_invariants();
+  test_wide_engram_gather();
+  test_pad_step_rows();
   std::printf("ALL WAVE 12 INVARIANT & PROPERTY TESTS PASSED!\n");
   return 0;
 }

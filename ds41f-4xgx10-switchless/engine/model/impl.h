@@ -21,6 +21,7 @@
 #include "model/model.h"
 #include "model/loop.h"
 #include "model/ops.h"
+#include "model/spec_batch.h"
 
 namespace model {
 namespace detail {
@@ -300,7 +301,7 @@ struct Model::Impl {
   void inject(Sink* sink, int L, const char* name, int pos0, int R, void* dev, size_t row_bytes);
   // Engram's all-gather moves a fixed segment per row count (one rank may own every cell), so a
   // captured step does not depend on where the step's rows live.
-  static size_t engram_seg(int R) { return (size_t)R * kEngramCols * kEngramRow; }
+  static size_t engram_seg(int R) { return ops::engram_seg(R); }
   // The positions the dense index scans are checked against: the whole cache. index_dense takes the scan's
   // length from the step's positions, so its launch, and the graph of a row count, is the same for every
   // context (the graph maps keep this key).
@@ -317,9 +318,12 @@ struct Model::Impl {
   }
   void engram_prepare(int pos0, int R, const uint64_t seq[2]);
   void engram_submit(int R, const uint64_t seq[2]);  // the store's requests for the rows' ids
-  // a batch step's rows: each one's token into its slot's history, then its session's hashes
+  // a batch step's rows: each one's token into its slot's history, then its session's hashes; submitted at the rows
+  // of the body that runs them (a wide step's bucket), or at R with exact_rows (a golden or dump step)
   void engram_rows(int R, const int32_t* tok, const int32_t* pos, const int32_t* slot, const uint64_t seq[2],
-                   int pad_to = 0);
+                   bool exact_rows);
+  // upstream's form (the last argument a row count) must not turn into exact_rows = true
+  void engram_rows(int, const int32_t*, const int32_t*, const int32_t*, const uint64_t*, int) = delete;
   void engram_apply(int L, int R);
   void project(const bf16* stream, int L, int h, int R);
   void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0);

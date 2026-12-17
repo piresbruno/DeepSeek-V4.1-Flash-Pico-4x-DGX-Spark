@@ -24,9 +24,34 @@ __host__ __device__ inline int spec_body_rows(int R) {  // the rows that body ru
   return R <= kDecodeRows ? R : wide_bucket_rows(spec_body(R) - kDecodeRows);
 }
 
+// The entries of a batch step past its R rows repeat row R - 1, its token too: a wide bucket's pad rows compute row
+// R - 1's values and add no experts. (A token -1 - j, a row of the previous step's sample, is resolved per entry.)
+__host__ __device__ inline void pad_step_rows(StepIn& d, int R) {
+  for (int r = R; r < kMaxRows; ++r) {
+    d.tokens[r] = d.tokens[R - 1];
+    d.pos[r] = d.pos[R - 1], d.slot[r] = d.slot[R - 1], d.sess[r] = d.sess[R - 1];
+  }
+}
+
+// Engram's all-gather moves engram_seg(rows) bytes from each rank, rows being those of the body that runs. The host's
+// offsets into the gathered segments must use the same rows: a wide step's are its bucket's, not its own.
+// exact_rows: a golden or dump step, which runs its own rows in no bucket.
+inline size_t engram_seg(int rows) { return (size_t)rows * kEngramCols * kEngramRow; }
+inline uint32_t engram_cell_off(int owner, uint32_t index, int rows) {
+  return (uint32_t)(owner * engram_seg(rows) + (size_t)index * kEngramRow);
+}
+inline int engram_body_rows(int R, bool exact_rows) { return exact_rows ? R : spec_body_rows(R); }
+// Fills the pad rows' ids ([rows][2][kEngramCols]) with row R - 1's; returns the rows to submit.
+inline int engram_pad_ids(uint32_t* ids, int R, bool exact_rows) {
+  const int B = engram_body_rows(R, exact_rows), w = 2 * kEngramCols;
+  for (int r = R; r < B; ++r)
+    for (int c = 0; c < w; ++c) ids[(size_t)r * w + c] = ids[(size_t)(R - 1) * w + c];
+  return B;
+}
+
 // A batch verify step's rows from the entries' spec states: the entries on (sess_on), in entry order,
 // each its next_rows rows (its bonus token, then its drafts) at next_pos0 .., with its slot (sess_slot)
-// and its entry index in sess[]; the entries past R repeat the last row's (tokens 0); row0[k] entry k's
+// and its entry index in sess[]; the entries past R repeat the last row's; row0[k] entry k's
 // first row (an entry off: where it would have started). Returns R, which the host keeps within
 // kMaxRows (the entries' caps) and above 0 (it launches with an entry on).
 // copy drafts (DSGB10_EXACT_SOLO, model.cu): xb != 0: a one-entry step may hold 1 + n rows only when it is at most kLowRows
@@ -114,10 +139,7 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
   for (int k = ns; k < kMaxSess; ++k) row0[k] = 0;
   if (R < 1) R = 1;  // never: the host launches with an entry on
   d.rows = R;
-  for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's (wide64: its token too, so that a
-    d.tokens[r] = d.tokens[R - 1];      // wide bucket's pad rows compute row R - 1's values and add no experts)
-    d.pos[r] = d.pos[R - 1], d.slot[r] = d.slot[R - 1], d.sess[r] = d.sess[R - 1];
-  }
+  pad_step_rows(d, R);
   return R;
 }
 
