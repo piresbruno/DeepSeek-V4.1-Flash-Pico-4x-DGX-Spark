@@ -11,11 +11,26 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/ds41f-4xgx10-switchless"
 
-# An inherited PROFILE (irori's envExports, or `PROFILE=lossless ./start.sh`) wins over .env
-PROFILE_ENV="${PROFILE-}"
-[ -f "$ROOT/.env" ] && source "$ROOT/.env"
+# Variables from the caller's environment (irori's envExports, or `VAR=... ./start.sh`) win over .env:
+# remember the caller's non-empty values for the keys .env assigns, source .env for defaults, then
+# restore the caller's values.
+declare -A CALLER_ENV=()
+if [ -f "$ROOT/.env" ]; then
+  while IFS= read -r line; do
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+    name="${BASH_REMATCH[2]}"
+    [ -n "${!name-}" ] && CALLER_ENV["$name"]="${!name}"
+  done < "$ROOT/.env"
+  # shellcheck disable=SC1091
+  source "$ROOT/.env"
+  for name in "${!CALLER_ENV[@]}"; do
+    printf -v "$name" '%s' "${CALLER_ENV[$name]}"
+    export "$name"
+  done
+fi
+unset CALLER_ENV line name
 
-PROFILE="${PROFILE_ENV:-${PROFILE:-max-speed}}"
+PROFILE="${PROFILE:-max-speed}"
 # MODEL_RELEASE (1214 or 1017) sets MODEL_NAME's default, the chat encoding and the weights expected
 # shellcheck disable=SC1091
 source "$ROOT/model-release.sh"
