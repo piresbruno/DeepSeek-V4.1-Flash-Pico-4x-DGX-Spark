@@ -25,6 +25,7 @@ if [ -f "$ROOT/.env" ]; then
   source "$ROOT/.env"
   for name in "${!CALLER_ENV[@]}"; do
     printf -v "$name" '%s' "${CALLER_ENV[$name]}"
+    # shellcheck disable=SC2163
     export "$name"
   done
 fi
@@ -128,12 +129,14 @@ if [ "$USE_HAIRPIN" = "1" ]; then
   export HAIRPIN_CONF="${HAIRPIN_CONF:-$ROOT/networking/hairpin.conf}"
   test -f "$HAIRPIN_CONF" || { echo "ERROR: Missing $HAIRPIN_CONF (bash networking/generate-hairpin-conf.sh ./fleet.conf), or set USE_HAIRPIN=0"; exit 1; }
   for r in 0 1 2 3; do
+    # shellcheck disable=SC1090
     host=$(. "$HAIRPIN_CONF"; eval echo "\$R${r}_HOST")
     cmds=$(bash "$HAIRPIN_SH" print-routes "$host")
     [ -n "$cmds" ] || { echo "ERROR: no hairpin routes for '$host' in $HAIRPIN_CONF"; exit 1; }
     if [ "$host" = "$(hostname -s)" ]; then
       run=(sudo -n sh -e)
     else
+      # shellcheck disable=SC1090
       dest=$(. "$FLEET"; eval echo "\${RANK${r}_SSH:-}")
       run=(ssh -o BatchMode=yes -o ConnectTimeout=10 "${dest:-$host}" 'sudo -n sh -e')
     fi
