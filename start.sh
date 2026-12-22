@@ -11,11 +11,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/ds41f-4xgx10-switchless"
 
-# An inherited PROFILE (irori's envExports, or `PROFILE=lossless ./start.sh`) wins over .env
-PROFILE_ENV="${PROFILE-}"
-[ -f "$ROOT/.env" ] && source "$ROOT/.env"
+# Variables from the caller's environment (irori's envExports, or `VAR=... ./start.sh`) win over .env:
+# remember the caller's non-empty values for the keys .env assigns, source .env for defaults, then
+# restore the caller's values.
+declare -A CALLER_ENV=()
+if [ -f "$ROOT/.env" ]; then
+  while IFS= read -r line; do
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+    name="${BASH_REMATCH[2]}"
+    [ -n "${!name-}" ] && CALLER_ENV["$name"]="${!name}"
+  done < "$ROOT/.env"
+  # shellcheck disable=SC1091
+  source "$ROOT/.env"
+  for name in "${!CALLER_ENV[@]}"; do
+    printf -v "$name" '%s' "${CALLER_ENV[$name]}"
+    # shellcheck disable=SC2163
+    export "$name"
+  done
+fi
+unset CALLER_ENV line name
 
-PROFILE="${PROFILE_ENV:-${PROFILE:-max-speed}}"
+PROFILE="${PROFILE:-max-speed}"
 # MODEL_RELEASE (1214 or 1017) sets MODEL_NAME's default, the chat encoding and the weights expected
 # shellcheck disable=SC1091
 source "$ROOT/model-release.sh"
@@ -113,12 +129,14 @@ if [ "$USE_HAIRPIN" = "1" ]; then
   export HAIRPIN_CONF="${HAIRPIN_CONF:-$ROOT/networking/hairpin.conf}"
   test -f "$HAIRPIN_CONF" || { echo "ERROR: Missing $HAIRPIN_CONF (bash networking/generate-hairpin-conf.sh ./fleet.conf), or set USE_HAIRPIN=0"; exit 1; }
   for r in 0 1 2 3; do
+    # shellcheck disable=SC1090
     host=$(. "$HAIRPIN_CONF"; eval echo "\$R${r}_HOST")
     cmds=$(bash "$HAIRPIN_SH" print-routes "$host")
     [ -n "$cmds" ] || { echo "ERROR: no hairpin routes for '$host' in $HAIRPIN_CONF"; exit 1; }
     if [ "$host" = "$(hostname -s)" ]; then
       run=(sudo -n sh -e)
     else
+      # shellcheck disable=SC1090
       dest=$(. "$FLEET"; eval echo "\${RANK${r}_SSH:-}")
       run=(ssh -o BatchMode=yes -o ConnectTimeout=10 "${dest:-$host}" 'sudo -n sh -e')
     fi
