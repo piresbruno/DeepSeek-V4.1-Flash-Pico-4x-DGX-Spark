@@ -20,6 +20,7 @@
 #   sudo bash setup-nic-hairpin.sh status
 #   sudo bash setup-nic-hairpin.sh down
 #   bash setup-nic-hairpin.sh print-routes [HOST]   # the opposite-rank routes, as ip commands
+#   bash setup-nic-hairpin.sh print-check           # commands that fail unless hairpin is up (run as root)
 
 set -euo pipefail
 
@@ -133,6 +134,21 @@ route_commands() {  # host -> the ip commands that set its routes
   done
 }
 
+# Shell commands that exit 1, saying what is missing, unless `up` has completed on the node that runs them:
+# the TX tagger, and the two transit filters in the ASIC. start.sh runs them on every node before a launch.
+check_commands() {
+  cat <<EOF
+bad=""
+pgrep -x cx7_tx_tag >/dev/null || bad="cx7_tx_tag is not running; "
+n=0
+for dev in $D0_F0 $D0_F1 $D1_F0 $D1_F1; do
+  if tc filter show dev "\$dev" ingress pref 100 2>/dev/null | grep -qw in_hw; then n=\$((n + 1)); fi
+done
+[ "\$n" -eq 2 ] || bad="\${bad}\$n of 2 tc hairpin filters in hardware; "
+[ -z "\$bad" ] || { echo "hairpin is down: \${bad%; }"; exit 1; }
+EOF
+}
+
 clear_tc() {
   for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
     tc filter del dev "$dev" ingress pref 100 2>/dev/null || true
@@ -191,6 +207,9 @@ case "$ACTION" in
   print-routes)  # no root: what `up` and start.sh run on ${2:-this host}
     route_commands "${2:-$HOST}"
     ;;
+  print-check)  # no root: what start.sh runs on every node
+    check_commands
+    ;;
   status)
     echo "=== [$HOST] cx7_tx_tag daemon ==="
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
@@ -217,7 +236,7 @@ case "$ACTION" in
     done
     ;;
   *)
-    echo "Usage: sudo bash $0 {up|down|status} | bash $0 print-routes [HOST]"
+    echo "Usage: sudo bash $0 {up|down|status} | bash $0 {print-routes [HOST]|print-check}"
     exit 2
     ;;
 esac

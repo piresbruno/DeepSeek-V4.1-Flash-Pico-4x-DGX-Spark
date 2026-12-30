@@ -46,6 +46,10 @@ Every node hairpins exactly one opposite-rank pair on one domain, keeping all 4 
    sudo systemctl daemon-reload
    sudo systemctl enable --now cx7-hairpin.service
    ```
+   A node can't finish `up` while a Spark it is cabled to is still off, so the unit retries every 15 s until it
+   succeeds: the boot order does not matter. `start.sh` checks the filters and the TX tagger on every node and
+   names any node where hairpin is down (`sudo systemctl restart cx7-hairpin` there). If you installed the unit
+   before this retry was added, copy it again and run `sudo systemctl daemon-reload`.
 
 ## Teardown / Rollback
 

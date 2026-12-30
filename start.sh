@@ -128,6 +128,8 @@ if [ "$USE_HAIRPIN" = "1" ]; then
   HAIRPIN_SH="$ROOT/networking/setup-nic-hairpin.sh"
   export HAIRPIN_CONF="${HAIRPIN_CONF:-$ROOT/networking/hairpin.conf}"
   test -f "$HAIRPIN_CONF" || { echo "ERROR: Missing $HAIRPIN_CONF (bash networking/generate-hairpin-conf.sh ./fleet.conf), or set USE_HAIRPIN=0"; exit 1; }
+  check=$(bash "$HAIRPIN_SH" print-check)
+  down=""
   for r in 0 1 2 3; do
     # shellcheck disable=SC1090
     host=$(. "$HAIRPIN_CONF"; eval echo "\$R${r}_HOST")
@@ -142,8 +144,18 @@ if [ "$USE_HAIRPIN" = "1" ]; then
     fi
     printf '%s\n' "$cmds" | "${run[@]}" ||
       { echo "ERROR: could not set the hairpin routes on $host (needs passwordless sudo for ip), or set USE_HAIRPIN=0"; exit 1; }
+    # Routes alone are not enough: without the filters and the TX tagger every rank aborts (rc 134) on its
+    # first transfer with "transport retry counter exceeded", after loading all the weights.
+    if ! out=$(printf '%s\n' "$check" | "${run[@]}" 2>&1); then
+      echo "ERROR: $host: ${out:-hairpin check failed}"
+      down="$down $host"
+    fi
   done
-  echo "Hairpin routes set on all 4 Sparks"
+  if [ -n "$down" ]; then
+    echo "ERROR: on each of:$down, run 'sudo systemctl restart cx7-hairpin' (or 'sudo bash networking/setup-nic-hairpin.sh up'), or set USE_HAIRPIN=0"
+    exit 1
+  fi
+  echo "Hairpin routes set and forwarding up on all 4 Sparks"
 fi
 
 case "$PROFILE" in
