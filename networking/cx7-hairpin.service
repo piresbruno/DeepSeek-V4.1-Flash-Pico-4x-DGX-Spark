@@ -6,10 +6,15 @@
 Description=ConnectX-7 hardware ASIC hairpin for 4x DGX Spark switchless RoCE ring (DSGB10_RING_DIRECT=3)
 After=network-online.target
 Wants=network-online.target
+# Never stop retrying (see Restart below)
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# `up` fails while a cabled neighbour is still off: retry until it has booted, whatever the boot order
+Restart=on-failure
+RestartSec=15
 ExecStart=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh up
 ExecStop=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh down
 
